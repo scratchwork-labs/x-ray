@@ -3,9 +3,12 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -138,6 +141,43 @@ func TestCellSyncer_RetiredElsewhereLeavesTheIndexes(t *testing.T) {
 	got := events(t, ch)
 	require.Len(t, got, 1)
 	assert.Equal(t, "delete", got[0].Op)
+}
+
+// A replica that restarts knows only the cells. After a mix of accepted and
+// refused tool calls it holds exactly the items the calls reported written, as
+// the replica that answered them does.
+func TestRestartAfterRefusedWrites_HoldsOnlyReported(t *testing.T) {
+	mem := NewMemoryStore()
+	fakeClient := newFakeCellClient(t)
+	lost := func(_ int, name string) bool { return strings.HasPrefix(name, "lost-") }
+	srv, sid := persistServer(t, mem, NewCellSyncer(refuseWrites(fakeClient, errRefusedByTest, lost), mem, zerolog.Nop()))
+
+	written := map[string]bool{}
+	for _, id := range []string{"kept-a", "lost-b", "kept-c", "kept-e"} {
+		out := callTool(t, srv, sid, "upsert_memory", noteArgs(id, "content of "+id))
+		if out["status"] == "created" {
+			written[out["id"].(string)] = true
+		}
+	}
+	// The replacement's create is refused, so kept-c is never retired.
+	out := callTool(t, srv, sid, "supersede_memory", map[string]any{"old_id": "kept-c", "new_id": "lost-d", "kind": "note", "scope": "public", "title": "Runbook", "content": "a replacement"})
+	if id, ok := out["id"].(string); ok {
+		written[id] = true
+	}
+	if out := callTool(t, srv, sid, "delete_memory", map[string]any{"id": "kept-e"}); out["status"] == "deleted" {
+		delete(written, "kept-e")
+	}
+	reported := make([]string, 0, len(written))
+	for id := range written {
+		reported = append(reported, id)
+	}
+	sort.Strings(reported)
+
+	restarted := NewMemoryStore()
+	require.NoError(t, NewCellSyncer(fakeClient, restarted, zerolog.Nop()).SeedAll(context.Background(), "ns"))
+	assert.Equal(t, reported, idsOf(storeState(restarted)), "the restarted replica holds what the calls reported")
+	assert.Equal(t, reported, idsOf(storeState(mem)), "and so does the replica that answered them")
+	require.NotNil(t, restarted.Get("kept-c"), "the refused supersede left the old cell active")
 }
 
 func idsOf(items []*MemoryItem) []string {

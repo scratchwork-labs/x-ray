@@ -330,13 +330,38 @@ func matchesSubjectFilter(item Item, subject string) bool {
 	return ok && v == subject
 }
 
+// Change is one item a write changed, both sides read under the store lock the
+// write held: Before as the write found the item (nil when the write created
+// it) and After as the write left it. A host that takes the write back puts
+// Before back while the stored item is still After.
+type Change struct {
+	Before *Item
+	After  Item
+}
+
+// changeFrom is a Change whose Before is a copy of before, when there was one.
+func changeFrom(before Item, existed bool, after Item) Change {
+	c := Change{After: after}
+	if existed {
+		b := before.Clone()
+		c.Before = &b
+	}
+	return c
+}
+
 // Upsert adds or updates a single memory item.
 // Returns an error string if validation fails; item is unchanged in that case.
 func (s *Store) Upsert(item Item) (Item, string) {
+	c, msg := s.UpsertChange(item)
+	return c.After, msg
+}
+
+// UpsertChange is Upsert that also reports the item the write replaced.
+func (s *Store) UpsertChange(item Item) (Change, string) {
 	s.coerce(&item)
 	byDefault := s.stampDeadline(&item)
 	if msg := s.validate(item); msg != "" {
-		return Item{}, msg
+		return Change{}, msg
 	}
 
 	s.mu.Lock()
@@ -349,7 +374,7 @@ func (s *Store) Upsert(item Item) (Item, string) {
 	origin, originErr := resolveOrigin(existing.Origin, hasExisting, item.Origin)
 	if originErr != "" {
 		s.mu.Unlock()
-		return Item{}, originErr
+		return Change{}, originErr
 	}
 	item.Origin = origin
 	if byDefault && hasExisting {
@@ -376,15 +401,17 @@ func (s *Store) Upsert(item Item) (Item, string) {
 	}
 	s.before(&item)
 	item = s.storeLocked(item) // Title/Content/ID may have just changed — refresh the search cache before storing
+	c := changeFrom(existing, hasExisting, item)
 	s.mu.Unlock()
 	s.notifyChange("upsert", &item, "", item.Kind)
-	return item, ""
+	return c, ""
 }
 
 // storeLocked stores item, refreshes its lexical cache, marks dirty, indexes
-// it and signals watchers: the sequence Upsert and UpsertDedup's merge path
-// share. It returns item with the cache populated, since item is passed by
-// value. The caller holds s.mu, unlocks, then calls notifyChange itself.
+// it and signals watchers: the sequence Upsert, UpsertDedup's merge path and
+// Put share. It returns item with the cache populated, since item is passed by
+// value. The caller holds s.mu, unlocks, then publishes the change if it is to
+// be published.
 func (s *Store) storeLocked(item Item) Item {
 	s.buildCache(&item)
 	s.cells[item.ID] = item.Clone()
@@ -441,26 +468,33 @@ func mergeMemoryTags(existing, incoming []string) []string {
 // comes from item, Tags is the union (existing first) and UpdatedAt is bumped.
 // No hit inserts item as Upsert would.
 func (s *Store) UpsertDedup(item Item) (result Item, mergedInto string, validationErr string) {
+	c, mergedInto, validationErr := s.UpsertDedupChange(item)
+	return c.After, mergedInto, validationErr
+}
+
+// UpsertDedupChange is UpsertDedup that also reports the item the write
+// replaced: the cell of that id, or the near-duplicate it merged into.
+func (s *Store) UpsertDedupChange(item Item) (c Change, mergedInto string, validationErr string) {
 	s.coerce(&item)
 	// The delegations to Upsert below take the item as the caller gave it, so
 	// Upsert can tell a deadline it stamps itself from one the caller set.
 	orig := item
 	byDefault := s.stampDeadline(&item)
 	if msg := s.validate(item); msg != "" {
-		return Item{}, "", msg
+		return Change{}, "", msg
 	}
 
 	if !memoryDedupEligibleKinds[item.Kind] {
-		result, validationErr = s.Upsert(orig)
-		return result, "", validationErr
+		c, validationErr = s.UpsertChange(orig)
+		return c, "", validationErr
 	}
 
 	s.mu.Lock()
 	if strings.TrimSpace(item.ID) != "" {
 		if _, exists := s.cells[item.ID]; exists {
 			s.mu.Unlock()
-			result, validationErr = s.Upsert(orig)
-			return result, "", validationErr
+			c, validationErr = s.UpsertChange(orig)
+			return c, "", validationErr
 		}
 	}
 
@@ -475,14 +509,14 @@ func (s *Store) UpsertDedup(item Item) (result Item, mergedInto string, validati
 	match, score, found := FindNearDuplicate(candidates, item)
 	if !found {
 		s.mu.Unlock()
-		result, validationErr = s.Upsert(orig)
-		return result, "", validationErr
+		c, validationErr = s.UpsertChange(orig)
+		return c, "", validationErr
 	}
 
 	origin, originErr := resolveOrigin(match.Origin, true, item.Origin)
 	if originErr != "" {
 		s.mu.Unlock()
-		return Item{}, "", originErr
+		return Change{}, "", originErr
 	}
 	merged := item.Clone()
 	merged.Origin = origin
@@ -502,6 +536,7 @@ func (s *Store) UpsertDedup(item Item) (result Item, mergedInto string, validati
 
 	s.before(&merged)
 	merged = s.storeLocked(merged)
+	c = changeFrom(match, true, merged)
 	s.mu.Unlock()
 	s.notifyChange("upsert", &merged, "", merged.Kind)
 
@@ -513,7 +548,7 @@ func (s *Store) UpsertDedup(item Item) (result Item, mergedInto string, validati
 		Float64("score", score).
 		Msg("memory: near-duplicate merged")
 
-	return merged, match.ID, ""
+	return c, match.ID, ""
 }
 
 // Get returns a copy of one memory item by ID, passed through the Read
@@ -735,6 +770,32 @@ func (s *Store) Delete(id string) bool {
 		s.mu.Unlock()
 		return false
 	}
+	s.deleteLocked(id)
+	s.mu.Unlock()
+	s.notifyChange("delete", nil, id, item.Kind)
+	return true
+}
+
+// DeleteIfStored is Delete, but only while the item held under id was last
+// updated at stored, read and removed under one hold of the lock: a host takes
+// back the write that created the item without removing a newer one. It
+// returns the item it removed.
+func (s *Store) DeleteIfStored(id string, stored time.Time) (Item, bool) {
+	s.mu.Lock()
+	item, ok := s.cells[id]
+	if !ok || !item.UpdatedAt.Time.Equal(stored) {
+		s.mu.Unlock()
+		return Item{}, false
+	}
+	s.deleteLocked(id)
+	s.mu.Unlock()
+	s.notifyChange("delete", nil, id, item.Kind)
+	return item, true
+}
+
+// deleteLocked removes id and its index entries. The caller holds s.mu and,
+// once it has released it, publishes the delete.
+func (s *Store) deleteLocked(id string) {
 	delete(s.cells, id)
 	s.dirty()
 	if s.kw != nil {
@@ -744,37 +805,48 @@ func (s *Store) Delete(id string) bool {
 		s.vocab.Remove(id)
 	}
 	s.signal()
-	s.mu.Unlock()
-	s.notifyChange("delete", nil, id, item.Kind)
-	return true
 }
 
 // Expire marks a memory item as stale.
 func (s *Store) Expire(id string) bool {
+	_, ok := s.ExpireChange(id)
+	return ok
+}
+
+// ExpireChange is Expire that also reports the item before and after.
+func (s *Store) ExpireChange(id string) (Change, bool) {
 	s.mu.Lock()
 	item, ok := s.cells[id]
 	if !ok {
 		s.mu.Unlock()
-		return false
+		return Change{}, false
 	}
-	item.Status = "stale"
-	item.UpdatedAt = metav1.NewTime(time.Now())
-	s.cells[id] = item
-	s.dirty()
-	// Stale items are excluded from search; drop them from the lexical index
-	// too.
-	if s.kw != nil {
-		s.kw.Remove(id)
-	}
-	if s.vocab != nil {
-		s.vocab.Remove(id)
-	}
-	s.signal()
+	after := s.expireLocked(item)
+	c := changeFrom(item, true, after)
 	s.mu.Unlock()
 	// Expiry is a soft delete, but the change feed only has upsert and delete, so
 	// it is published as a delete.
 	s.notifyChange("delete", nil, id, item.Kind)
-	return true
+	return c, true
+}
+
+// expireLocked stores item stale and drops it from the lexical indexes, since
+// stale items are excluded from search. It returns a copy of the item as stored
+// now. The caller holds s.mu and, once it has released it, publishes the
+// expiry as a delete.
+func (s *Store) expireLocked(item Item) Item {
+	item.Status = "stale"
+	item.UpdatedAt = metav1.NewTime(time.Now())
+	s.cells[item.ID] = item
+	s.dirty()
+	if s.kw != nil {
+		s.kw.Remove(item.ID)
+	}
+	if s.vocab != nil {
+		s.vocab.Remove(item.ID)
+	}
+	s.signal()
+	return item.Clone()
 }
 
 // RefutedRecord is the JSON held under RefutedDataKey.
@@ -785,12 +857,21 @@ type RefutedRecord struct {
 }
 
 // Refute refutes a cell: it records data.refuted {reason, evidence, at},
-// expires the cell through Expire, then expires every active derived cell that
-// cites it, one hop only (an evidenceRef naming the id, with or without a cell:
-// prefix, or a link to it). Observed, human and verified cells are never
-// cascaded. It returns whether the cell existed and the ids expired as a
-// consequence.
+// expires the cell, then expires every active derived cell that cites it, one
+// hop only (an evidenceRef naming the id, with or without a cell: prefix, or a
+// link to it). Observed, human and verified cells are never cascaded. It
+// returns whether the cell existed and the ids expired as a consequence.
 func (s *Store) Refute(id, reason string, evidence []string, now time.Time) (refuted bool, cascaded []string) {
+	changes, refuted := s.RefuteChanges(id, reason, evidence, now)
+	for _, c := range changes[min(1, len(changes)):] {
+		cascaded = append(cascaded, c.After.ID)
+	}
+	return refuted, cascaded
+}
+
+// RefuteChanges is Refute that reports every cell it changed, before and
+// after: the refuted cell first, then the cascaded ones in id order.
+func (s *Store) RefuteChanges(id, reason string, evidence []string, now time.Time) ([]Change, bool) {
 	return s.refute(id, reason, evidence, now, true)
 }
 
@@ -814,21 +895,34 @@ func (s *Store) CountPrivateOwned(userHash string) int {
 // RefuteOnly is Refute without the cascade: only the named cell is retired, so
 // a caller that owns that cell alone cannot retire cells that cite it.
 func (s *Store) RefuteOnly(id, reason string, evidence []string, now time.Time) bool {
-	refuted, _ := s.refute(id, reason, evidence, now, false)
+	_, refuted := s.RefuteOnlyChange(id, reason, evidence, now)
 	return refuted
 }
 
-func (s *Store) refute(id, reason string, evidence []string, now time.Time, cascade bool) (refuted bool, cascaded []string) {
+// RefuteOnlyChange is RefuteOnly that also reports the cell before and after.
+func (s *Store) RefuteOnlyChange(id, reason string, evidence []string, now time.Time) (Change, bool) {
+	changes, refuted := s.refute(id, reason, evidence, now, false)
+	if !refuted {
+		return Change{}, false
+	}
+	return changes[0], true
+}
+
+// refute records the refutation and expires the cell and, with cascade, the
+// cells that cite it, all under one hold of the lock, so no write lands between
+// the record and the expiries.
+func (s *Store) refute(id, reason string, evidence []string, now time.Time, cascade bool) ([]Change, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return false, nil
+		return nil, false
 	}
 	s.mu.Lock()
 	item, ok := s.cells[id]
 	if !ok {
 		s.mu.Unlock()
-		return false, nil
+		return nil, false
 	}
+	before := item.Clone()
 	if evidence == nil {
 		evidence = []string{}
 	}
@@ -840,27 +934,28 @@ func (s *Store) refute(id, reason string, evidence []string, now time.Time, casc
 		}
 		data[RefutedDataKey] = memoryv1.DataEntry{Bytes: base64.StdEncoding.EncodeToString(raw), Mime: "application/json"}
 		item.Data = data
-		s.cells[id] = item
 	}
-	var hits []string
+	var hits []Item
 	for cid, c := range s.cells {
 		if !cascade || cid == id || !c.IsActive() || c.Origin != OriginDerived {
 			continue
 		}
 		if citesCell(c, id) {
-			hits = append(hits, cid)
+			hits = append(hits, c)
 		}
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].ID < hits[j].ID })
+	changes := make([]Change, 0, 1+len(hits))
+	changes = append(changes, Change{Before: &before, After: s.expireLocked(item)})
+	for _, c := range hits {
+		after := s.expireLocked(c)
+		changes = append(changes, changeFrom(c, true, after))
 	}
 	s.mu.Unlock()
-
-	s.Expire(id)
-	sort.Strings(hits)
-	for _, cid := range hits {
-		if s.Expire(cid) {
-			cascaded = append(cascaded, cid)
-		}
+	for _, c := range changes {
+		s.notifyChange("delete", nil, c.After.ID, c.After.Kind)
 	}
-	return true, cascaded
+	return changes, true
 }
 
 // citesCell reports whether c names id in its evidence refs (with or without
@@ -1450,21 +1545,29 @@ func (s *Store) keywordSearchOpt(userHash, query, kind, subject string, limit, p
 // stays in the map with status superseded and leaves the lexical indexes. It
 // returns false, writing nothing, when id or byID is empty, equal, or unknown.
 func (s *Store) MarkSuperseded(id, byID string) bool {
+	_, _, ok := s.MarkSupersededChange(id, byID)
+	return ok
+}
+
+// MarkSupersededChange is MarkSuperseded that also reports the retired cell and
+// the keeper, each before and after.
+func (s *Store) MarkSupersededChange(id, byID string) (retired, kept Change, ok bool) {
 	if id == "" || byID == "" || id == byID {
-		return false
+		return Change{}, Change{}, false
 	}
 
 	s.mu.Lock()
 	old, ok := s.cells[id]
 	if !ok {
 		s.mu.Unlock()
-		return false
+		return Change{}, Change{}, false
 	}
 	keeper, ok := s.cells[byID]
 	if !ok {
 		s.mu.Unlock()
-		return false
+		return Change{}, Change{}, false
 	}
+	oldBefore, keeperBefore := old.Clone(), keeper.Clone()
 
 	nowMeta := metav1.NewTime(time.Now())
 
@@ -1486,14 +1589,15 @@ func (s *Store) MarkSuperseded(id, byID string) bool {
 
 	s.dirty()
 	s.signal()
+	retired = Change{Before: &oldBefore, After: old.Clone()}
+	kept = Change{Before: &keeperBefore, After: keeper.Clone()}
 	s.mu.Unlock()
 
 	// Same two notifications as Supersede: the retired cell leaves the live view
 	// (delete) and the keeper's changed Supersedes is republished (upsert).
 	s.notifyChange("delete", nil, id, old.Kind)
-	keeperClone := keeper.Clone()
-	s.notifyChange("upsert", &keeperClone, "", keeperClone.Kind)
-	return true
+	s.notifyChange("upsert", &kept.After, "", kept.After.Kind)
+	return retired, kept, true
 }
 
 // DefaultHypothesisStaleAfter and DefaultUnknownStaleAfter are the deadlines
@@ -1736,11 +1840,22 @@ func (s *Store) PublishRemoved(gone []Removed) {
 func (s *Store) Put(item Item) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.buildCache(&item)
-	s.cells[item.ID] = item.Clone()
-	s.dirty()
-	s.indexLocked(item)
-	s.signal()
+	s.storeLocked(item)
+}
+
+// PutIfStored is Put, but only while the item held under item's id was last
+// updated at stored, read and replaced under one hold of the lock: a host takes
+// a write back with it (item is a Change's Before) without overwriting a newer
+// one. Like Put it publishes nothing. It reports whether it stored item.
+func (s *Store) PutIfStored(item Item, stored time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.cells[item.ID]
+	if !ok || !cur.UpdatedAt.Time.Equal(stored) {
+		return false
+	}
+	s.storeLocked(item)
+	return true
 }
 
 // Indexed reports whether id has entries in the lexical index.

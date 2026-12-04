@@ -79,7 +79,7 @@ func TestRefute_DoesNotSnapshotTheWholeStore(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	changed, found := s.Refute(context.Background(), res.ID, "no evidence", nil)
+	changed, _, found := s.Refute(context.Background(), res.ID, "no evidence", nil)
 	runtime.ReadMemStats(&after)
 
 	require.True(t, found)

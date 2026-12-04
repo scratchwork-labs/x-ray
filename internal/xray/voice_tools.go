@@ -669,13 +669,18 @@ func defUpsertMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHas
 			if isPrivateScope(scope) && userHash != "" {
 				subject = userHash
 			}
+			unlock := lockCellWrites(syncer)
+			defer unlock()
 			result, errMsg := memory.Upsert(voiceWriteCtx(ctx, userHash), id, kind, scope, title, content, subject, confidence, "", nil, nil)
 			if errMsg != "" {
 				return fmt.Sprintf(`{"error":%q}`, errMsg), nil
 			}
-			if syncer != nil && result.Item != nil {
-				it := result.Item
-				go func() { syncer.Persist(context.Background(), it, namespace) }() //nolint:errcheck
+			if syncer != nil {
+				if err := persistCell(ctx, syncer, result.Item, namespace); err != nil {
+					syncer.logger.Error().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
+					memory.UndoWrite(result.Snapshot)
+					return errJSON(notSavedMsg(err)), nil
+				}
 			}
 			b, _ := json.Marshal(map[string]any{"id": result.ID, "status": result.Status, "kind": kind, "title": title})
 			return string(b), nil
@@ -701,6 +706,8 @@ func defDeleteMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHas
 			if id == "" {
 				return "", fmt.Errorf("id is required")
 			}
+			unlock := lockCellWrites(syncer)
+			defer unlock()
 			item := memory.Get(id)
 			if item == nil {
 				return fmt.Sprintf(`{"error":"not found","id":%q}`, id), nil
@@ -711,10 +718,15 @@ func defDeleteMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHas
 			if item.Subject != userHash {
 				return `{"error":"forbidden","reason":"note belongs to another user"}`, nil
 			}
-			memory.Delete(id)
 			if syncer != nil {
-				go func() { syncer.Remove(context.Background(), id, namespace) }() //nolint:errcheck
+				if err := removeCell(ctx, syncer, id, namespace); err != nil {
+					syncer.logger.Error().Err(err).Str("id", id).Msg("remove cell CR failed")
+					return errJSON(notDeletedMsg(err)), nil
+				}
 			}
+			// The cell watch may have forgotten the note already; ForgetCell then
+			// does nothing, where Delete would announce a bare id to every client.
+			memory.ForgetCell(id)
 			b, _ := json.Marshal(map[string]any{"status": "deleted", "id": id})
 			return string(b), nil
 		},
@@ -874,15 +886,20 @@ func defSaveMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHash 
 			if k, _ := args["kind"].(string); k == "episodic" {
 				kind = "episodic"
 			}
+			unlock := lockCellWrites(syncer)
+			defer unlock()
 			// Voice sessions are always user-scoped: notes are private to the caller
 			// (scope=private, subject=userHash). ADR-037.
 			result, errMsg := memory.Upsert(voiceWriteCtx(ctx, userHash), "", kind, scopePrivate, title, content, userHash, "medium", "", nil, nil)
 			if errMsg != "" {
 				return fmt.Sprintf(`{"error":%q}`, errMsg), nil
 			}
-			if syncer != nil && result.Item != nil {
-				it := result.Item
-				go func() { syncer.Persist(context.Background(), it, namespace) }() //nolint:errcheck
+			if syncer != nil {
+				if err := persistCell(ctx, syncer, result.Item, namespace); err != nil {
+					syncer.logger.Error().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
+					memory.UndoWrite(result.Snapshot)
+					return errJSON(notSavedMsg(err)), nil
+				}
 			}
 			b, _ := json.Marshal(map[string]any{"id": result.ID, "status": result.Status})
 			return string(b), nil

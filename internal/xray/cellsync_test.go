@@ -629,3 +629,70 @@ func TestCellToItem_ReadsProvenance(t *testing.T) {
 	cell.Spec.Origin = OriginVerified
 	assert.Equal(t, OriginVerified, viewOf(itemOfCell(cell)).Origin)
 }
+
+// refuseMode says how refusingCellSyncer's client fails the writes it is given.
+// Create, Update and Delete are returned as the call's error without reaching
+// the fake. Block makes Create, Update and Delete wait for the call's context
+// and return its error. CreateThenFail performs the Create, then returns
+// context.DeadlineExceeded: the write landed but the caller is told it did not.
+type refuseMode struct {
+	Create, Update, Delete error
+	Block                  bool
+	CreateThenFail         bool
+}
+
+// newFakeCellClient builds a fake client that knows the MemoryCell scheme.
+func newFakeCellClient(t *testing.T) client.WithWatch {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	return fake.NewClientBuilder().WithScheme(scheme).Build()
+}
+
+// refusingCellSyncer builds a CellSyncer over a client that fails writes as mode
+// says. The second result is the fake underneath, for asserting what really
+// landed.
+func refusingCellSyncer(t *testing.T, mem *MemoryStore, mode refuseMode) (*CellSyncer, client.Client) {
+	t.Helper()
+	fakeClient := newFakeCellClient(t)
+	wait := func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	refusing := interceptor.NewClient(fakeClient, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if mode.Block {
+				return wait(ctx)
+			}
+			if mode.Create != nil {
+				return mode.Create
+			}
+			if err := c.Create(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if mode.CreateThenFail {
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if mode.Block {
+				return wait(ctx)
+			}
+			if mode.Update != nil {
+				return mode.Update
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if mode.Block {
+				return wait(ctx)
+			}
+			if mode.Delete != nil {
+				return mode.Delete
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	return NewCellSyncer(refusing, mem, zerolog.Nop()), fakeClient
+}

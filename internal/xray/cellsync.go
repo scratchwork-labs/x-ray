@@ -73,6 +73,10 @@ type CellSyncer struct {
 	// into its own store and index; followers only skip the cluster writes the
 	// leader makes (ADR-068).
 	leader func() bool
+
+	// writeMu serializes the write tools: each holds it from the store change
+	// through the cell persist and any undo (see lockCellWrites).
+	writeMu sync.Mutex
 }
 
 func NewCellSyncer(c client.Client, memory *MemoryStore, logger zerolog.Logger) *CellSyncer {

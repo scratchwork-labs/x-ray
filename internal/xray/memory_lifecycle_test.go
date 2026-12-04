@@ -30,12 +30,13 @@ func TestValidateWrite(t *testing.T) {
 func TestExpire(t *testing.T) {
 	s := newTestStore()
 	upsertItem(t, s, "old-note", "note", "public", "Old", "an out of date note", "", nil)
-	got := s.Expire("old-note")
+	got, _ := s.Expire("old-note")
 	require.NotNil(t, got)
 	assert.Equal(t, "stale", got.Status)
 	assert.Nil(t, s.Get("old-note"), "a stale item is not returned as active")
 	assert.Empty(t, s.KeywordSearch("out of date note", "", "", 5))
-	assert.Nil(t, s.Expire("missing"))
+	got, _ = s.Expire("missing")
+	assert.Nil(t, got)
 }
 
 func TestSupersede(t *testing.T) {
@@ -44,7 +45,7 @@ func TestSupersede(t *testing.T) {
 	ctx := context.Background()
 	upsertItem(t, s, "ttl-v1", "stable_fact", "public", "Cache TTL", "sixty seconds", "", nil)
 
-	changed, errMsg := s.Supersede(ctx, "ttl-v1", "ttl-v2", "stable_fact", "public", "Cache TTL", "ninety seconds", "", "high", nil)
+	changed, _, errMsg := s.Supersede(ctx, "ttl-v1", "ttl-v2", "stable_fact", "public", "Cache TTL", "ninety seconds", "", "high", nil)
 	require.Empty(t, errMsg)
 	require.Len(t, changed, 2)
 	assert.Equal(t, "ttl-v2", changed[0].ID)
@@ -52,9 +53,9 @@ func TestSupersede(t *testing.T) {
 	assert.Equal(t, "superseded", s.GetItem("ttl-v1").Status)
 	assert.Equal(t, "active", s.GetItem("ttl-v2").Status)
 
-	_, errMsg = s.Supersede(ctx, "missing", "x", "note", "public", "T", "c", "", "", nil)
+	_, _, errMsg = s.Supersede(ctx, "missing", "x", "note", "public", "T", "c", "", "", nil)
 	assert.Equal(t, "not_found", errMsg)
-	_, errMsg = s.Supersede(ctx, "ttl-v2", "ttl-v2", "note", "public", "T", "c", "", "", nil)
+	_, _, errMsg = s.Supersede(ctx, "ttl-v2", "ttl-v2", "note", "public", "T", "c", "", "", nil)
 	assert.Contains(t, errMsg, "different id")
 }
 
@@ -63,12 +64,12 @@ func TestSupersede_DerivedCannotReplaceHuman(t *testing.T) {
 	ctx := context.Background()
 	_, errMsg := s.Upsert(withWriteOrigin(ctx, OriginHuman), "mine", "note", "public", "T", "a person wrote this", "", "", "", nil, nil)
 	require.Empty(t, errMsg)
-	_, errMsg = s.Supersede(ctx, "mine", "theirs", "note", "public", "T", "a model rewrote it", "", "", nil)
+	_, _, errMsg = s.Supersede(ctx, "mine", "theirs", "note", "public", "T", "a model rewrote it", "", "", nil)
 	assert.Equal(t, errDerivedReplacesHuman, errMsg)
 	assert.Equal(t, "active", s.GetItem("mine").Status, "nothing was changed")
 	assert.Nil(t, s.GetItem("theirs"))
 
-	changed, errMsg := s.Supersede(withWriteOrigin(ctx, OriginHuman), "mine", "mine-v2", "note", "public", "T", "a person revised it", "", "", nil)
+	changed, _, errMsg := s.Supersede(withWriteOrigin(ctx, OriginHuman), "mine", "mine-v2", "note", "public", "T", "a person revised it", "", "", nil)
 	require.Empty(t, errMsg)
 	assert.Equal(t, OriginHuman, changed[0].Origin)
 }

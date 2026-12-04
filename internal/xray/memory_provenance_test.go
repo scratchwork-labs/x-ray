@@ -55,7 +55,7 @@ func TestRefute_RetiresCellAndCascadesToDerivedCitations(t *testing.T) {
 	seedOrigin(s, "two-hops", OriginDerived, []string{"cites-ref"}, nil)
 	seedOrigin(s, "unrelated", OriginDerived, nil, nil)
 
-	changed, found := s.Refute(context.Background(), "root", "measured otherwise", []string{"event-9"})
+	changed, _, found := s.Refute(context.Background(), "root", "measured otherwise", []string{"event-9"})
 	require.True(t, found)
 
 	var ids []string
@@ -84,7 +84,7 @@ func TestRefute_RetiresCellAndCascadesToDerivedCitations(t *testing.T) {
 }
 
 func TestRefute_UnknownID(t *testing.T) {
-	_, found := newTestStore().Refute(context.Background(), "nope", "r", nil)
+	_, _, found := newTestStore().Refute(context.Background(), "nope", "r", nil)
 	assert.False(t, found)
 }
 
@@ -169,7 +169,7 @@ func TestConsolidateMemory(t *testing.T) {
 	b, _ := s.Upsert(ctx, "", "stable_fact", "public", "TTL again", text, "", "high", "", nil, nil)
 	other, _ := s.Upsert(ctx, "", "stable_fact", "public", "Other", "Deploys freeze on fridays after noon for every region we operate", "", "high", "", nil, nil)
 
-	report, changed := s.ConsolidateMemory("", false)
+	report, changed, _ := s.ConsolidateMemory("", false)
 	require.Len(t, report.Groups, 1)
 	assert.Equal(t, 3, report.Scanned)
 	assert.Equal(t, b.ID, report.Groups[0].Keep, "higher confidence is kept")
@@ -178,7 +178,7 @@ func TestConsolidateMemory(t *testing.T) {
 	assert.Empty(t, changed)
 	assert.Equal(t, "active", s.GetItem(a.ID).Status, "a report writes nothing")
 
-	report, changed = s.ConsolidateMemory("", true)
+	report, changed, _ = s.ConsolidateMemory("", true)
 	assert.True(t, report.Applied)
 	assert.Equal(t, 1, report.Superseded)
 	assert.Equal(t, "superseded", s.GetItem(a.ID).Status)
@@ -186,7 +186,7 @@ func TestConsolidateMemory(t *testing.T) {
 	assert.Equal(t, "active", s.GetItem(other.ID).Status)
 	assert.Len(t, changed, 2)
 
-	again, _ := s.ConsolidateMemory("", true)
+	again, _, _ := s.ConsolidateMemory("", true)
 	assert.Empty(t, again.Groups, "a second sweep finds nothing")
 }
 

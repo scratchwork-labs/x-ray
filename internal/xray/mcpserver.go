@@ -371,6 +371,8 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 				return mcp.NewToolResultText(`{"error":"event_date must be RFC3339 (e.g. 2026-06-15T09:00:00Z) or YYYY-MM-DD"}`), nil
 			}
 		}
+		unlock := lockCellWrites(syncer)
+		defer unlock()
 		var data map[string]mcell.DataEntry
 		if imageData != "" {
 			if imageMime == "" {
@@ -394,15 +396,14 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 			b, _ := json.Marshal(map[string]string{"error": errMsg})
 			return mcp.NewToolResultText(string(b)), nil
 		}
-		logger.Info().Str("id", result.ID).Str("status", result.Status).Str("kind", kind).Str("title", title).Msg("mcp upsert_memory")
-		if syncer != nil && result.Item != nil {
-			it := result.Item
-			go func() {
-				if err := syncer.Persist(context.Background(), it, namespace); err != nil {
-					logger.Warn().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
-				}
-			}()
+		if syncer != nil {
+			if err := persistCell(ctx, syncer, result.Item, namespace); err != nil {
+				logger.Error().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
+				memory.UndoWrite(result.Snapshot)
+				return mcp.NewToolResultText(errJSON(notSavedMsg(err))), nil
+			}
 		}
+		logger.Info().Str("id", result.ID).Str("status", result.Status).Str("kind", kind).Str("title", title).Msg("mcp upsert_memory")
 		out := map[string]any{"id": result.ID, "status": result.Status, "kind": kind, "title": title}
 		if result.Status == "merged" {
 			out["merged_into"] = result.ID
@@ -411,17 +412,21 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		return mcp.NewToolResultText(string(b)), nil
 	})
 
-	persistAll := func(items []*MemoryItem) {
+	// persistChanged persists the items a multi-item write changed, in order, and
+	// returns nil when every one landed or there is no cluster. Otherwise the
+	// writes not persisted are undone, and the result names the ids persisted and
+	// the ids not.
+	persistChanged := func(ctx context.Context, items []*MemoryItem, snaps []ItemSnapshot) *mcp.CallToolResult {
 		if syncer == nil {
-			return
+			return nil
 		}
-		go func() {
-			for _, it := range items {
-				if err := syncer.Persist(context.Background(), it, namespace); err != nil {
-					logger.Warn().Err(err).Str("id", it.ID).Msg("persist cell CR failed")
-				}
-			}
-		}()
+		out := persistInOrder(ctx, logger, memory, syncer, namespace, items, snaps)
+		if out.Err == nil {
+			return nil
+		}
+		// persisted is [] rather than null when none landed
+		b, _ := json.Marshal(map[string]any{"error": notSavedMsg(out.Err), "persisted": append([]string{}, out.Persisted...), "failed": out.Failed})
+		return mcp.NewToolResultText(string(b))
 	}
 
 	s.AddTool(mcp.NewTool("refute_memory",
@@ -442,6 +447,8 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if strings.TrimSpace(reason) == "" {
 			return mcp.NewToolResultText(`{"error":"reason is required"}`), nil
 		}
+		unlock := lockCellWrites(syncer)
+		defer unlock()
 		item := memory.GetItem(id)
 		if item == nil || (isPrivateScope(item.Scope) && item.Subject != subject) {
 			return mcp.NewToolResultText(`{"error":"not found"}`), nil
@@ -450,13 +457,21 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 			return mcp.NewToolResultText(errMemberSharedTarget), nil
 		}
 		var changed []*MemoryItem
+		var snaps []ItemSnapshot
+		var found bool
 		if bound {
 			// no cascade: a member's refutation never reaches a cell they do not own
-			changed, _ = memory.RefuteOnly(ctx, id, reason, stringList(args["evidence"]))
+			changed, snaps, found = memory.RefuteOnly(ctx, id, reason, stringList(args["evidence"]))
 		} else {
-			changed, _ = memory.Refute(ctx, id, reason, stringList(args["evidence"]))
+			changed, snaps, found = memory.Refute(ctx, id, reason, stringList(args["evidence"]))
 		}
-		persistAll(changed)
+		if !found {
+			// the cell watch dropped it since the lookup
+			return mcp.NewToolResultText(`{"error":"not found"}`), nil
+		}
+		if res := persistChanged(ctx, changed, snaps); res != nil {
+			return res, nil
+		}
 		cascaded := make([]string, 0, len(changed))
 		for _, c := range changed[min(1, len(changed)):] {
 			cascaded = append(cascaded, c.ID)
@@ -474,8 +489,15 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		args := req.GetArguments()
 		subject, _ := args["subject"].(string)
 		apply, _ := args["apply"].(bool)
-		report, changed := memory.ConsolidateMemory(subject, apply)
-		persistAll(changed)
+		// A report-only sweep reads; only one that retires cells takes the lock.
+		if apply {
+			unlock := lockCellWrites(syncer)
+			defer unlock()
+		}
+		report, changed, snaps := memory.ConsolidateMemory(subject, apply)
+		if res := persistChanged(ctx, changed, snaps); res != nil {
+			return res, nil
+		}
 		logger.Info().Int("groups", len(report.Groups)).Bool("apply", apply).Msg("mcp consolidate_memory")
 		b, _ := json.MarshalIndent(report, "", "  ")
 		return mcp.NewToolResultText(string(b)), nil
@@ -493,6 +515,8 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if bound {
 			subject = owner
 		}
+		unlock := lockCellWrites(syncer)
+		defer unlock()
 		item := memory.GetItem(id)
 		if item == nil || (isPrivateScope(item.Scope) && item.Subject != subject) {
 			return mcp.NewToolResultText(`{"error":"not found"}`), nil
@@ -500,7 +524,18 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if bound && !isPrivateScope(item.Scope) {
 			return mcp.NewToolResultText(errMemberSharedTarget), nil
 		}
-		persistAll([]*MemoryItem{memory.Expire(id)})
+		expired, snaps := memory.Expire(id)
+		if expired == nil {
+			// the cell watch dropped it since the lookup
+			return mcp.NewToolResultText(`{"error":"not found"}`), nil
+		}
+		if syncer != nil {
+			if err := persistCell(ctx, syncer, expired, namespace); err != nil {
+				logger.Error().Err(err).Str("id", expired.ID).Msg("persist cell CR failed")
+				memory.UndoWrite(snaps...)
+				return mcp.NewToolResultText(errJSON(notSavedMsg(err))), nil
+			}
+		}
 		logger.Info().Str("id", id).Msg("mcp expire_memory")
 		b, _ := json.Marshal(map[string]any{"id": id, "status": "stale"})
 		return mcp.NewToolResultText(string(b)), nil
@@ -544,6 +579,8 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if scope == scopePrivate && subject == "" {
 			return mcp.NewToolResultText(errJSON("subject is required when scope=private")), nil
 		}
+		unlock := lockCellWrites(syncer)
+		defer unlock()
 		old := memory.GetItem(oldID)
 		if old == nil || (isPrivateScope(old.Scope) && old.Subject != subject) {
 			return mcp.NewToolResultText(errJSON("not found")), nil
@@ -555,11 +592,13 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if ev := stringList(args["evidence_refs"]); ev != nil {
 			opts = append(opts, WithEvidenceRefs(ev))
 		}
-		changed, errMsg := memory.Supersede(ctx, oldID, str("new_id"), kind, scope, str("title"), str("content"), subject, confidence, stringList(args["tags"]), opts...)
+		changed, snaps, errMsg := memory.Supersede(ctx, oldID, str("new_id"), kind, scope, str("title"), str("content"), subject, confidence, stringList(args["tags"]), opts...)
 		if errMsg != "" {
 			return mcp.NewToolResultText(errJSON(errMsg)), nil
 		}
-		persistAll(changed)
+		if res := persistChanged(ctx, changed, snaps); res != nil {
+			return res, nil
+		}
 		logger.Info().Str("old", oldID).Str("new", changed[0].ID).Msg("mcp supersede_memory")
 		b, _ := json.Marshal(map[string]any{"id": changed[0].ID, "superseded": oldID, "status": "created"})
 		return mcp.NewToolResultText(string(b)), nil
@@ -620,6 +659,8 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if bound {
 			subject = owner
 		}
+		unlock := lockCellWrites(syncer)
+		defer unlock()
 		item := memory.GetItem(id)
 		if item == nil || (bound && isPrivateScope(item.Scope) && item.Subject != subject) {
 			// for a member, another person's cell answers like a missing one
@@ -635,14 +676,15 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if isPrivateScope(item.Scope) && item.Subject != subject {
 			return mcp.NewToolResultText(`{"error":"forbidden","reason":"private item belongs to another subject"}`), nil
 		}
-		memory.Delete(id)
 		if syncer != nil {
-			go func() {
-				if err := syncer.Remove(context.Background(), id, namespace); err != nil {
-					logger.Warn().Err(err).Str("id", id).Msg("remove cell CR failed")
-				}
-			}()
+			if err := removeCell(ctx, syncer, id, namespace); err != nil {
+				logger.Error().Err(err).Str("id", id).Msg("remove cell CR failed")
+				return mcp.NewToolResultText(errJSON(notDeletedMsg(err))), nil
+			}
 		}
+		// The cell watch may have forgotten the item already; ForgetCell then does
+		// nothing, where Delete would announce a bare id to every client.
+		memory.ForgetCell(id)
 		logger.Info().Str("id", id).Msg("mcp delete_memory")
 		b, _ := json.Marshal(map[string]any{"status": "deleted", "id": id})
 		return mcp.NewToolResultText(string(b)), nil

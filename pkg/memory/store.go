@@ -359,7 +359,7 @@ func (s *Store) Refute(ctx context.Context, id, reason string, evidence []string
 	if !visible(s.m.GetItem(id), q.Subject) {
 		return nil, refuse("refute_memory", "not found")
 	}
-	changed, _ := s.m.Refute(s.ctx(ctx), id, reason, evidence)
+	changed, _, _ := s.m.Refute(s.ctx(ctx), id, reason, evidence)
 	out := &xray.RefuteResult{ID: id, Status: "stale", Cascaded: []string{}}
 	for _, c := range changed[1:] {
 		out.Cascaded = append(out.Cascaded, c.ID)
@@ -390,7 +390,7 @@ func (s *Store) Supersede(ctx context.Context, oldID string, w xray.Write) (*xra
 	if w.EvidenceRefs != nil {
 		opts = append(opts, ixray.WithEvidenceRefs(w.EvidenceRefs))
 	}
-	changed, errMsg := s.m.Supersede(s.ctx(ctx), oldID, w.ID, w.Kind, w.Scope, w.Title, w.Content, w.Subject, w.Confidence, w.Tags, opts...)
+	changed, _, errMsg := s.m.Supersede(s.ctx(ctx), oldID, w.ID, w.Kind, w.Scope, w.Title, w.Content, w.Subject, w.Confidence, w.Tags, opts...)
 	if errMsg != "" {
 		return nil, refuse("supersede_memory", errMsg)
 	}
@@ -401,7 +401,7 @@ func (s *Store) Supersede(ctx context.Context, oldID string, w xray.Write) (*xra
 // restatements. WithSubject restricts the sweep to one subject.
 func (s *Store) Consolidate(_ context.Context, apply bool, opts ...xray.QueryOption) (*xray.ConsolidationReport, error) {
 	q := xray.ResolveQuery(opts...)
-	rep, _ := s.m.ConsolidateMemory(q.Subject, apply)
+	rep, _, _ := s.m.ConsolidateMemory(q.Subject, apply)
 	out := &xray.ConsolidationReport{Scanned: rep.Scanned, Superseded: rep.Superseded, Applied: rep.Applied}
 	for _, g := range rep.Groups {
 		out.Groups = append(out.Groups, xray.ConsolidationGroup{Kind: g.Kind, Keep: g.Keep, KeepTitle: g.KeepTitle, Superseded: g.Superseded, Scores: g.Scores})

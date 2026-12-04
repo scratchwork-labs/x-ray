@@ -529,6 +529,24 @@ func (s *CellStore) put(doc IndexEntry, embedding []float32) {
 	target.insert(doc, embedding)
 }
 
+// Embedding returns a copy of the vector held for id, from whichever subject's
+// index holds it, and whether one is held.
+func (s *CellStore) Embedding(id string) ([]float32, bool) {
+	for _, idx := range s.snapshotSubjects() {
+		idx.mu.RLock()
+		e, ok := idx.entries[id]
+		var vec []float32
+		if ok {
+			vec = slices.Clone(e.Embedding)
+		}
+		idx.mu.RUnlock()
+		if ok {
+			return vec, true
+		}
+	}
+	return nil, false
+}
+
 // Search returns the top-k results across every subject's index. An optional
 // kindFilter (e.g. "stable_fact") restricts them to one kind. Subject-scoped
 // search is SearchSubject.

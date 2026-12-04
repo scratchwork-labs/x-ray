@@ -481,11 +481,28 @@ func WithEvidenceRefs(refs []string) UpsertOption {
 }
 
 // UpsertResult is the outcome of an Upsert: the id, whether the item was
-// created, updated or merged into the cell it restated, and the stored item.
+// created, updated or merged into the cell it restated, the stored item, and
+// the snapshot that takes the write back (for a merge, the target as it was).
 type UpsertResult struct {
-	ID     string      `json:"id"`
-	Status string      `json:"status"` // "created", "updated" or "merged"
-	Item   *MemoryItem `json:"-"`
+	ID       string       `json:"id"`
+	Status   string       `json:"status"` // "created", "updated" or "merged"
+	Item     *MemoryItem  `json:"-"`
+	Snapshot ItemSnapshot `json:"-"`
+}
+
+// ItemSnapshot is one item as a write found it, for taking the write back in
+// memory with UndoWrite. Before is nil when the write created the item; Vector
+// is the vector the index held for it, nil when none; Stored is the UpdatedAt of
+// the item the write stored.
+type ItemSnapshot struct {
+	ID     string
+	Before *MemoryItem
+	Vector []float32
+	Stored time.Time
+
+	// held is the store's own copy of Before, internal flags included: what
+	// UndoWrite puts back.
+	held *memstore.Item
 }
 
 // Upsert creates or updates a memory item matched by ID (if provided) or
@@ -580,16 +597,17 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 		it.Subject = subject
 	}
 
-	var res memstore.Item
+	var c memstore.Change
 	var mergedInto, errMsg string
 	if !hasPrior && !o.noDedup && dedupKinds[kind] && !private && !s.noWriteDedup.Load() {
-		res, mergedInto, errMsg = s.eng.UpsertDedup(it)
+		c, mergedInto, errMsg = s.eng.UpsertDedupChange(it)
 	} else {
-		res, errMsg = s.eng.Upsert(it)
+		c, errMsg = s.eng.UpsertChange(it)
 	}
 	if errMsg != "" {
 		return UpsertResult{}, errMsg
 	}
+	res := c.After
 	status := "created"
 	if hasPrior {
 		status = "updated"
@@ -598,6 +616,7 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 		status = "merged"
 	}
 
+	snap := s.snapshot(c)
 	if s.cells != nil && !private {
 		embedCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -605,7 +624,20 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 			s.logger.Warn().Err(err).Str("id", res.ID).Msg("embed failed")
 		}
 	}
-	return UpsertResult{ID: res.ID, Status: status, Item: viewOf(res)}, ""
+	return UpsertResult{ID: res.ID, Status: status, Item: viewOf(res), Snapshot: snap}, ""
+}
+
+// snapshot is the record that takes c back. Call it before the vector index
+// is changed for the item, so Vector is the one the item had before.
+func (s *MemoryStore) snapshot(c memstore.Change) ItemSnapshot {
+	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before}
+	if c.Before != nil {
+		snap.Before = viewOf(*c.Before)
+		if s.cells != nil {
+			snap.Vector, _ = s.cells.Embedding(c.Before.ID)
+		}
+	}
+	return snap
 }
 
 func stripOwnerTags(tags []string) []string {
@@ -708,37 +740,38 @@ func (s *MemoryStore) retired(it memstore.Item) {
 // Expire retires a cell without a verdict on it: it is out of date, not wrong
 // (Refute is for wrong). The cell is kept with status stale and leaves every
 // index. The returned item is already stored in the process; a caller backed by
-// the cluster persists it. nil when id names no cell.
-func (s *MemoryStore) Expire(id string) *MemoryItem {
-	id = strings.TrimSpace(id)
-	before, ok := s.eng.Get(id)
-	if !ok || !s.eng.Expire(id) {
-		return nil
+// the cluster persists it, and on failure takes it back with the snapshots. nil
+// when id names no cell.
+func (s *MemoryStore) Expire(id string) (*MemoryItem, []ItemSnapshot) {
+	c, ok := s.eng.ExpireChange(strings.TrimSpace(id))
+	if !ok {
+		return nil, nil
 	}
-	s.retired(before)
-	after, _ := s.eng.Get(id)
-	return viewOf(after)
+	snap := s.snapshot(c)
+	s.retired(c.After)
+	return viewOf(c.After), []ItemSnapshot{snap}
 }
 
 // Supersede replaces the cell oldID with a new one: the new cell is written (as
 // Upsert writes it, so origin, id handling and size caps apply) and lists oldID
 // in Supersedes, and the old cell is retired with status superseded. A derived
 // write cannot supersede a human cell. The returned items are the new cell then
-// the old one, both already stored in the process.
-func (s *MemoryStore) Supersede(ctx context.Context, oldID, newID, kind, scope, title, content, subject, confidence string, tags []string, opts ...UpsertOption) (changed []*MemoryItem, errMsg string) {
+// the old one, both already stored in the process, with a snapshot of each in
+// the same order.
+func (s *MemoryStore) Supersede(ctx context.Context, oldID, newID, kind, scope, title, content, subject, confidence string, tags []string, opts ...UpsertOption) (changed []*MemoryItem, snaps []ItemSnapshot, errMsg string) {
 	old, ok := s.eng.Get(strings.TrimSpace(oldID))
 	if !ok {
-		return nil, "not_found"
+		return nil, nil, "not_found"
 	}
 	if newID == old.ID {
-		return nil, "the replacement must have a different id from the cell it supersedes"
+		return nil, nil, "the replacement must have a different id from the cell it supersedes"
 	}
 	origin := writeOriginFrom(ctx)
 	if origin == "" {
 		origin = OriginDerived
 	}
 	if effectiveOrigin(old.Origin) == OriginHuman && origin == OriginDerived {
-		return nil, errDerivedReplacesHuman
+		return nil, nil, errDerivedReplacesHuman
 	}
 	var o upsertOpts
 	for _, opt := range opts {
@@ -749,20 +782,26 @@ func (s *MemoryStore) Supersede(ctx context.Context, oldID, newID, kind, scope, 
 	o.noDedup = true
 	o.supersedes = mergeTags(o.supersedes, []string{old.ID})
 	if kind == "" || scope == "" || content == "" {
-		return nil, "kind, scope, and content are required"
+		return nil, nil, "kind, scope, and content are required"
 	}
 	if msg := writeBoundary(kind, title, content, nil); msg != "" {
-		return nil, msg
+		return nil, nil, msg
 	}
 	res, errMsg := s.write(ctx, newID, kind, scope, title, content, subject, confidence, "", nil, tags, o)
 	if errMsg != "" {
-		return nil, errMsg
+		return nil, nil, errMsg
 	}
-	s.eng.MarkSuperseded(old.ID, res.ID)
-	s.retired(old)
-	oldAfter, _ := s.eng.Get(old.ID)
-	newer, _ := s.eng.Get(res.ID)
-	return []*MemoryItem{viewOf(newer), viewOf(oldAfter)}, ""
+	sup, kept, ok := s.eng.MarkSupersededChange(old.ID, res.ID)
+	if !ok {
+		// The old cell went between the lookup and the retire: only the write
+		// happened.
+		return []*MemoryItem{res.Item}, []ItemSnapshot{res.Snapshot}, ""
+	}
+	oldSnap := s.snapshot(sup)
+	s.retired(sup.After)
+	newSnap := res.Snapshot
+	newSnap.Stored = kept.After.UpdatedAt.Time
+	return []*MemoryItem{viewOf(kept.After), viewOf(sup.After)}, []ItemSnapshot{newSnap, oldSnap}, ""
 }
 
 // Refute marks a cell wrong: it records {reason, evidence, at} under
@@ -770,22 +809,22 @@ func (s *MemoryStore) Supersede(ctx context.Context, oldID, newID, kind, scope, 
 // derived cell that cites it, one hop only: an evidence ref naming the id or a
 // link to it. Observed, human and verified cells are never cascaded. The
 // returned items are the changed cells, the refuted one first, already stored in
-// the process; a caller backed by the cluster persists each. found is false when
-// id names no cell.
-func (s *MemoryStore) Refute(ctx context.Context, id, reason string, evidence []string) (changed []*MemoryItem, found bool) {
-	id = strings.TrimSpace(id)
-	refuted, cascaded := s.eng.Refute(id, reason, evidence, time.Now())
-	if !refuted {
-		return nil, false
+// the process, with a snapshot of each in the same order; a caller backed by the
+// cluster persists each. found is false when id names no cell.
+func (s *MemoryStore) Refute(ctx context.Context, id, reason string, evidence []string) (changed []*MemoryItem, snaps []ItemSnapshot, found bool) {
+	changes, found := s.eng.RefuteChanges(strings.TrimSpace(id), reason, evidence, time.Now())
+	if !found {
+		return nil, nil, false
 	}
-	for _, cid := range append([]string{id}, cascaded...) {
+	changed, snaps = make([]*MemoryItem, 0, len(changes)), make([]ItemSnapshot, 0, len(changes))
+	for _, c := range changes {
+		snaps = append(snaps, s.snapshot(c))
 		// A retired item stays in the store with its scope and owner, which is
 		// all the delete event needs.
-		after, _ := s.eng.Get(cid)
-		s.retired(after)
-		changed = append(changed, viewOf(after))
+		s.retired(c.After)
+		changed = append(changed, viewOf(c.After))
 	}
-	return changed, true
+	return changed, snaps, true
 }
 
 // CountPrivateOwned is how many private cells owner holds, in any status.
@@ -794,14 +833,14 @@ func (s *MemoryStore) CountPrivateOwned(owner string) int { return s.eng.CountPr
 // RefuteOnly is Refute without the cascade: the named cell alone is retired.
 // An owner-bound MCP caller uses it, so a refutation never reaches a cell the
 // caller does not own (ADR-067).
-func (s *MemoryStore) RefuteOnly(ctx context.Context, id, reason string, evidence []string) (changed []*MemoryItem, found bool) {
-	id = strings.TrimSpace(id)
-	if !s.eng.RefuteOnly(id, reason, evidence, time.Now()) {
-		return nil, false
+func (s *MemoryStore) RefuteOnly(ctx context.Context, id, reason string, evidence []string) (changed []*MemoryItem, snaps []ItemSnapshot, found bool) {
+	c, found := s.eng.RefuteOnlyChange(strings.TrimSpace(id), reason, evidence, time.Now())
+	if !found {
+		return nil, nil, false
 	}
-	after, _ := s.eng.Get(id)
-	s.retired(after)
-	return []*MemoryItem{viewOf(after)}, true
+	snap := s.snapshot(c)
+	s.retired(c.After)
+	return []*MemoryItem{viewOf(c.After)}, []ItemSnapshot{snap}, true
 }
 
 // ConsolidationGroup is one near-duplicate cluster found by ConsolidateMemory:
@@ -828,10 +867,11 @@ type ConsolidationReport struct {
 // every member but each cluster's keeper (status superseded, the keeper's
 // Supersedes lists them). apply=false returns the same groups and writes
 // nothing. The second result is the changed cells, which a caller backed by the
-// cluster persists.
-func (s *MemoryStore) ConsolidateMemory(subject string, apply bool) (ConsolidationReport, []*MemoryItem) {
+// cluster persists, and the third a snapshot of each in the same order.
+func (s *MemoryStore) ConsolidateMemory(subject string, apply bool) (ConsolidationReport, []*MemoryItem, []ItemSnapshot) {
 	report := ConsolidationReport{Applied: apply}
 	var changed []*MemoryItem
+	var snaps []ItemSnapshot
 	for _, kind := range []string{"stable_fact", "operational_pattern", "watch_item", "hypothesis"} {
 		var items []memstore.Item
 		for _, it := range s.eng.Filtered("active", kind, "", subject, "", 0) {
@@ -873,19 +913,29 @@ func (s *MemoryStore) ConsolidateMemory(subject string, apply bool) (Consolidati
 			if !apply {
 				continue
 			}
+			// The keeper's snapshot spans the whole group: Before from its first
+			// retire, Stored from its last.
+			var keeper memstore.Change
 			for _, id := range group.Superseded {
-				if c, ok := s.eng.Get(id); ok {
-					s.eng.MarkSuperseded(id, keep.ID)
-					s.retired(c)
-					after, _ := s.eng.Get(id)
-					changed = append(changed, viewOf(after))
+				sup, kept, ok := s.eng.MarkSupersededChange(id, keep.ID)
+				if !ok {
+					continue
 				}
+				snaps = append(snaps, s.snapshot(sup))
+				s.retired(sup.After)
+				changed = append(changed, viewOf(sup.After))
+				if keeper.Before == nil {
+					keeper.Before = kept.Before
+				}
+				keeper.After = kept.After
 			}
-			kept, _ := s.eng.Get(keep.ID)
-			changed = append(changed, viewOf(kept))
+			if keeper.Before != nil {
+				snaps = append(snaps, s.snapshot(keeper))
+				changed = append(changed, viewOf(keeper.After))
+			}
 		}
 	}
-	return report, changed
+	return report, changed, snaps
 }
 
 // ScoredItem is a cell reached by Context and how strongly.
@@ -1267,6 +1317,36 @@ func (s *MemoryStore) Restore(ctx context.Context, it *MemoryItem) {
 	defer cancel()
 	if _, err := s.cells.Index(embedCtx, entryOf(item)); err != nil {
 		s.logger.Warn().Err(err).Str("id", item.ID).Msg("restore: embed failed; the item is kept for keyword search")
+	}
+}
+
+// UndoWrite takes writes back in memory, as a caller does when the cells they
+// changed could not be persisted. An item a write created is forgotten; any
+// other is put back exactly as it was held, with its keyword index, and with the
+// vector it had seeded straight into the vector index: an undo never embeds. An
+// item that is retired or private, had no vector, or whose vector the index
+// cannot take is left out of the vector index. An item rewritten since the write
+// (its UpdatedAt is no longer the one the write stored) is left alone: the check
+// and the change are one step under the store lock.
+func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
+	for _, snap := range snaps {
+		if snap.held == nil {
+			if it, ok := s.eng.DeleteIfStored(snap.ID, snap.Stored); ok {
+				s.dropVector(snap.ID)
+				s.publishDelete(it)
+			}
+			continue
+		}
+		item := *snap.held
+		if !s.eng.PutIfStored(item, snap.Stored) {
+			continue
+		}
+		seeded := item.IsActive() && !memstore.IsPrivateItem(item) && len(snap.Vector) > 0 &&
+			s.cells != nil && s.cells.SeedFromEmbedding(entryOf(item), snap.Vector)
+		if !seeded {
+			s.dropVector(item.ID)
+		}
+		s.publishChange("upsert", &item, "", "")
 	}
 }
 
