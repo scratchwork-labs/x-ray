@@ -192,21 +192,28 @@ func (s *subjectIndex) remove(id string) bool {
 }
 
 func (s *subjectIndex) search(embedding []float32, topK int, kindFilter string) []CellSearchResult {
+	// A kind-filtered search exact-scans that kind's entries instead of asking
+	// the graph. Fetching topK*N global neighbours and dropping the other kinds
+	// starves a minority kind: its cells never reach the fetch window when a
+	// populous kind fills it, so the search returns nothing for a kind that has
+	// plenty of matching cells. Scanning one kind is at most a few hundred dot
+	// products. It reads entries alone, so it does not rebuild a dirty graph
+	// first: that is left to the next search that reads the graph.
+	if kindFilter != "" {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if len(s.entries) == 0 {
+			return nil
+		}
+		return scanEntriesByKind(embedding, s.entries, topK, kindFilter)
+	}
+
 	s.freshen()
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if len(s.entries) == 0 {
 		return nil
-	}
-	// A kind-filtered search exact-scans that kind's entries instead of asking
-	// the graph. Fetching topK*N global neighbours and dropping the other kinds
-	// starves a minority kind: its cells never reach the fetch window when a
-	// populous kind fills it, so the search returns nothing for a kind that has
-	// plenty of matching cells. Scanning one kind is at most a few hundred dot
-	// products.
-	if kindFilter != "" {
-		return scanEntriesByKind(embedding, s.entries, topK, kindFilter)
 	}
 
 	q := cellNodeEmbedding{Vec: vector.F32(embedding)}
@@ -699,11 +706,18 @@ func capEmbedText(s string) string {
 	if len(s) <= maxCellEmbedChars {
 		return s
 	}
-	cut := maxCellEmbedChars
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	return cutOnRune(s, maxCellEmbedChars)
+}
+
+// cutOnRune cuts s to at most n bytes, on the last complete rune.
+func cutOnRune(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return s[:cut]
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // SearchExhaustive ranks every entry the caller may see by exact cosine, with no

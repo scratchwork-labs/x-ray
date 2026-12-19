@@ -19,6 +19,7 @@ import (
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/graph"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/ui"
+	"github.com/triageagent-dev/x-ray/v2/internal/memfiles"
 )
 
 // Updater re-indexes changed files into the live graph. Implemented by the
@@ -41,6 +42,10 @@ type Note struct {
 	Title string            // optional short name
 	Attrs map[string]string // optional caller facets (session, topic); the server adds "at" and "expires"
 	TTL   time.Duration     // how long to keep it: 0 = the server default, TTLNever (negative) = forever
+	// Key, when set, names the note: a second Remember with the same key replaces
+	// the first instead of adding another. A key is a relative path of plain
+	// names ("<project>/<name>"); the caller has already validated it.
+	Key string
 }
 
 // Remembered reports where a note landed.
@@ -69,6 +74,8 @@ type Rememberer interface {
 	// is not a Memory node in a notes map: forget is the undo of remember, not
 	// a general delete.
 	Forget(ctx context.Context, label, qn string) (Forgotten, error)
+	// ForgetKey removes the note that Remember stored under key.
+	ForgetKey(ctx context.Context, label, key string) (Forgotten, error)
 }
 
 // Deps are the graph + index + updater the tools operate on.
@@ -97,6 +104,30 @@ type Deps struct {
 	// in the remember tool's description so the caller knows what silence
 	// means. Zero reads as DefaultMemoryTTL, negative as never.
 	MemoryTTL time.Duration
+
+	// MemoryFiles, when set, puts remember and forget in the mode for Claude
+	// Code's memory files (ADR-070): a memory has a project and a name, saving
+	// the same pair again replaces it, none expires, and the Sink (when there
+	// is one) writes the Markdown file after the map has the memory.
+	MemoryFiles *MemoryFiles
+
+	// NoUpdate leaves update_code_graph out. A tenant endpoint behind a token
+	// sets it: the shared maps belong to every tenant, so one tenant's agent
+	// must not re-index them (audit T4). A local open server does not, since
+	// its plain /mcp offers the tool to the same callers.
+	NoUpdate bool
+}
+
+// MemoryFileSink writes and removes the Markdown copy of a memory.
+type MemoryFileSink interface {
+	Write(f memfiles.File) error
+	Remove(project, name string) error
+}
+
+// MemoryFiles marks a notes map as a memory-files map. Sink may be nil: the
+// map still takes memories by name, with no files written.
+type MemoryFiles struct {
+	Sink MemoryFileSink
 }
 
 // Resolved is one map's graph + index, returned by a Resolver. It is the
@@ -189,7 +220,9 @@ func NewReadOnly(d Deps) http.Handler {
 	registerImpactRO(s, d)
 	registerRiskRO(s, d)
 	registerStatsRO(s, d)
-	registerUpdateRO(s, d)
+	if !d.NoUpdate {
+		registerUpdateRO(s, d)
+	}
 	registerSkillTools(s, d)
 	registerRecall(s, d)
 	registerRemember(s, d)
@@ -526,14 +559,19 @@ func registerSearchDocs(s *server.MCPServer, d Deps) {
 func registerGetNode(s *server.MCPServer, d Deps) {
 	s.AddTool(mcp.NewTool("get_graph_node",
 		readOnlyTool(),
-		mcp.WithDescription("Return the full content of one node by its qualified name (qn) from a search hit: a doc's complete text, a section's body, a manifest's YAML, or a code symbol's signature — plus its relationships (calls, called_by, imports). One call gives the node's content and how it connects."),
+		mcp.WithDescription(nodeDescription),
 		mcp.WithString("qn", mcp.Description("Qualified name from a search hit (e.g. repo//docs/adr/043.md or repo//internal/foo.go::Bar.Baz)"), mcp.Required()),
+		mcp.WithBoolean("relations_only", mcp.Description("Leave the content out: identity, file and line and relationships only (default false)")),
 	), logged(d, "get_graph_node", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		qn, _ := req.GetArguments()["qn"].(string)
 		if qn == "" {
 			return mcp.NewToolResultError("qn is required"), nil
 		}
-		out, ok := NodeJSON(d.Graph, qn)
+		build := NodeJSON
+		if only, _ := req.GetArguments()["relations_only"].(bool); only {
+			build = NodeRelationsJSON
+		}
+		out, ok := build(d.Graph, qn)
 		if !ok {
 			return mcp.NewToolResultError("node not found: " + qn), nil
 		}
@@ -546,6 +584,16 @@ func registerGetNode(s *server.MCPServer, d Deps) {
 // MCP get_graph_node tools and the browser /node endpoint so all three return the
 // identical shape. Returns (nil,false) when the qn is not a node.
 func NodeJSON(g *graph.Graph, qn string) (map[string]any, bool) {
+	return nodeJSON(g, qn, true)
+}
+
+// NodeRelationsJSON is NodeJSON without the content: identity, place and
+// relationships only, for a caller that is tracing edges and not reading code.
+func NodeRelationsJSON(g *graph.Graph, qn string) (map[string]any, bool) {
+	return nodeJSON(g, qn, false)
+}
+
+func nodeJSON(g *graph.Graph, qn string, withContent bool) (map[string]any, bool) {
 	n, ok := g.Get(qn)
 	if !ok {
 		return nil, false
@@ -559,7 +607,9 @@ func NodeJSON(g *graph.Graph, qn string) (map[string]any, bool) {
 		"line_start": n.LineStart,
 		"line_end":   n.LineEnd,
 		"language":   n.Language,
-		"content":    nodeContent(g, n),
+	}
+	if withContent {
+		out["content"] = nodeContent(g, n)
 	}
 	// The node's own properties. A catalog entry carries its facts here as
 	// key/values (years, role, tier); code nodes carry none. Without this the
@@ -732,8 +782,10 @@ func mcpNodeTitle(n *graph.Node) string {
 func registerImpact(s *server.MCPServer, d Deps) {
 	s.AddTool(mcp.NewTool("get_graph_impact",
 		readOnlyTool(),
-		mcp.WithDescription("Compute the blast radius of changing one or more symbols: a bidirectional traversal over calls/imports/etc. returning impacted symbols and their distance. Use before editing to understand what a change touches."),
-		mcp.WithArray("seeds", mcp.Description("Qualified names of the symbols being changed"), mcp.Required()),
+		mcp.WithDescription(impactDescription),
+		mcp.WithArray("seeds", mcp.Description("Qualified names of the symbols to walk from"), mcp.Required()),
+		mcp.WithString("direction", mcp.Description("both (default), callers (upstream only) or callees (downstream only)"), mcp.Enum("both", "callers", "callees")),
+		mcp.WithBoolean("exclude_tests", mcp.Description("Leave test functions out of the result (default false)")),
 		mcp.WithNumber("depth", mcp.Description("Max traversal depth (default 2)")),
 		mcp.WithNumber("max_nodes", mcp.Description("Cap on impacted nodes (default 200)")),
 	), logged(d, "get_graph_impact", func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -750,7 +802,11 @@ func registerImpact(s *server.MCPServer, d Deps) {
 		if mn, ok := args["max_nodes"].(float64); ok && mn > 0 {
 			maxNodes = int(mn)
 		}
-		return jsonResult(impactResult(d.Graph, seeds, depth, maxNodes))
+		opt, err := impactOptions(args)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return jsonResult(impactResult(d.Graph, seeds, depth, maxNodes, opt))
 	}))
 }
 

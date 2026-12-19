@@ -2,6 +2,119 @@
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-15
+
+### Changed
+- **`recall` ranks notes by their words and their meaning together.** A query ranked the notes by cosine alone, so a sibling of the note asked for often came first: notes share a vocabulary, and the rare word in the question is what tells them apart. `recall` now fuses a BM25 order over the notes with the cosine order by reciprocal rank (`internal/codegraph/index/bm25.go`, `index.Select.Fuse`). On 1,011 notes and 120 queries the right note came first for 82% of plain questions (68% before) and was in the first ten for 98% (88% before); for keyword queries first place rose from 87% to 93%.
+
+### Fixed
+- **`recall` returns a note once.** A memory file present in several project folders is several notes with one text, and each copy took a place in the reply: a third of the first five places held a note already listed. Notes with the same text now collapse to the best ranked one, which reports the rest in `copies` (`internal/codegraph/mcpserver/recall.go`).
+
+## [2.15.1] - 2026-12-15
+
+### Changed
+- **A tenant endpoint on a local open server offers `update_code_graph`.** Since 2.13.1 no tenant endpoint offered it, so an agent connected at `/mcp/t/<tenant>` could not re-index a file it had just edited and its maps went stale. On a loopback server with no `-require-token` the plain `/mcp` already offers the tool to every local process, so the tenant endpoint now offers it too. Behind a token nothing changes: a tenant's agent still cannot re-index the shared maps (`cmd/xray/graph_tenants.go`).
+
+## [2.15.0] - 2026-12-15
+
+### Added
+- **`get_graph_impact` answers "who calls X" in one call.** The walk went both ways and returned only names and distances, so callers, callees and tests came back mixed and a caller question needed one `get_graph_node` per function. `direction` is now `both` (the default, unchanged), `callers` or `callees`, and `exclude_tests` leaves tests out. A one-way reply gives each symbol's kind, file and line, the node it was reached through and the edge kind, and says whether the list is complete or was cut at `max_nodes` (`internal/codegraph/graph/graph.go`, `internal/codegraph/mcpserver/results.go`). `xray graph impact` takes `-direction` and `-exclude-tests`.
+- **`get_graph_node` takes `relations_only`.** It returns the node's identity, file, line and relationships without the body, for tracing edges (`internal/codegraph/mcpserver/mcpserver.go`).
+
+### Fixed
+- **A Go function used as a value has a caller.** A handler passed to a registry, set in a struct literal, assigned or returned was not a call, so it had no incoming edge and its registration was missing from every impact walk. The Go parser now emits a `references` edge for such a use, and the linker keeps it only when it resolves to a function of the repository; locals and parameters are never taken for a function of the same name (`internal/codegraph/parser/extract_go.go`, `internal/codegraph/graph/graph.go`).
+- **A method call on the first value of a multi-result call resolves.** `a, b, c := s.get()` left `a` untyped unless the results were `(T, error)`, so `a.Method()` had no edge. The first result of any result list is now typed (`internal/codegraph/parser/helpers_go.go`).
+- **A call through a struct field of func type resolves.** With `client func() *Client`, `c := p.client(); c.Fetch()` had no edge. The field's result type is recorded and the linker follows the call (`internal/codegraph/parser/helpers_go.go`, `internal/codegraph/graph/link.go`).
+- The three code-graph fixes above reach a map when it is rebuilt.
+- **A search for one kind of cell does not rebuild the vector graph.** After a cell was deleted, or its vector replaced, the next search rebuilt the whole graph of that subject (about four seconds at 10,000 cells), also a search filtered by kind, which scans the entries and never reads the graph. A kind search now leaves a dirty graph to the next search that reads it (`pkg/memstore/index`, `TestMemoryCellStore_AKindSearchDoesNotRebuildTheGraph`).
+- **A cloned item has its own data map.** `Item.Clone` copied the tags, links and evidence but shared `Data` with the stored item, so a caller that changed the data of an item it got from `Items` changed the stored item too, without the store's lock (`pkg/memstore`, `TestItem_CloneSharesNoSliceAndExpiry`).
+
+## [2.14.0] - 2026-12-09
+
+### Added
+- **An embeddings endpoint that checks credentials works.** Until now gateway mode sent none, so LiteLLM, vLLM or llama.cpp `--api-key` answered 401 to every embedding. Two environment variables now apply to the `--embedding-endpoint` host (`POST /v1/embeddings`, and `POST /tokenize` for `--embedding-max-input-tokens`) in `xray serve`, every `xray graph` command and the SDK: `EMBEDDING_API_KEY` is sent as `Authorization: Bearer <key>`, the scheme OpenAI-compatible servers check; `EMBEDDING_HEADERS` adds any other headers as `name=value,name=value` with percent-encoded values, the format of `OTEL_EXPORTER_OTLP_HEADERS`, for a gateway that reads its key elsewhere (`x-litellm-api-key` on a LiteLLM behind a proxy, `api-key` on Azure OpenAI). They go to that origin only (scheme, host and port; host case and the default port do not matter), not to a redirect target, so `localhost` and `127.0.0.1` are different endpoints. A leading `Bearer` scheme in the key is dropped, and a key that is only the scheme is refused. A malformed value, a header that would break the request (`Content-Type`, `Accept-Encoding`, `Content-Encoding`, `Expect`, `Host`, the framing headers, `Proxy-Authorization` and `Proxy-Connection`), an `Authorization` that is only the `Bearer` scheme, an endpoint that is not an `http://` or `https://` URL while credentials are set, or an `Authorization` set by both is refused when the embedder is built, without echoing the value: `xray graph` commands exit with the error; `xray serve` logs it and, as for any embedder init failure, runs without semantic memory and, with `--mental-maps-dir`, without the code-graph tools. The endpoint's response body or error message in an error has the configured credentials masked: the key and every header whose name says auth, key, token, secret, password, credential, cookie, session or signature at any length, with the token of a value such as `Bearer …`; other header values (an org or tenant id) only from 8 bytes, so an ordinary error stays readable. The quoted text is cut to 512 bytes on a character boundary, since a gateway may echo the key it got. The startup logs and a failed request's error show the endpoint without userinfo or query; the startup logs name the headers sent (never their values) or say none are set, and warn when they go over plain http to a host other than loopback; a 401 or 403 from `/v1/embeddings` or `/tokenize` says to check both variables. In Vertex AI mode (no `--embedding-endpoint`) they are ignored with a warning. They are environment variables, not flags, so they stay out of `/proc/<pid>/cmdline`. The chart sets both from one Secret with `embedding.secretName`, keys optional; the Secret is read at start, so a rotated key needs a rollout (`internal/embedclient`).
+
+### Fixed
+- **`/mcp/t/<tenant>` no longer tells a caller which tenant names exist.** A valid token got 401 for an existing tenant it was not granted and 404 for an unknown one; without `-require-token` even a request with no token saw 401 and 404 apart, because the router looked the tenant up before the token. The router now checks the token first: no token, or a wrong or expired one, gets 401 with the `Bearer` challenge on every tenant path, as `-require-token` already answers in front of it (RFC 6750); a valid token gets the same 404 for an unknown tenant and for one it is not granted (ADR-069, decision 7).
+
+### Documentation
+- **ADR-069 and ADR-071 name what was built.** ADR-069 says that `--tenant-grants-file`, `tenantGrants`, `--mcp-agent-tokens-secret` and `notes.<key>` do not exist, and ADR-071 no longer says the `sqlite` backend refuses `--leader-elect` (that flag and the replica mesh exist only in `xray serve`). The message for a store whose `admin` is not an admin gives the fix for each backend: `xray graph agent-token` with `-store-path`, `-name` and `-tenants` on SQLite, deleting that agent's MemoryCell on cells. The help of `-tenants`, `-require-token` and `-memory-flush-dir` says they need a store, `-store-path` or `-store cells`, as the server checks; it said `-store-path`.
+
+## [2.13.1] - 2026-12-05
+
+### Changed
+- **The test that guards the voice model's text is exact.** The check added in 2.13.0 (#118) looked only at sentences containing a verb such as "call" or "use", so a removed tool name in any other sentence passed, and a memory kind in a sentence with such a verb failed. `TestVoiceModelText_NamesOnlyRegisteredTools` now checks every snake_case word in the model-visible text against the registered voice tools, their parameters and enum values, and the memory kinds, and rejects `get_pinned_items`, `get_agent_notes` and `get_memory_items`. No production code changes.
+
+### Fixed
+- **`forget` on a tenant with no notes yet no longer names other tenants' memory maps.** Its "no map named …; registered maps: …" error listed every map, `mem.<other>` included, because `remember` and `forget` ran without the caller's visibility rule (`cmd/xray/graph_tenants.go`). The same held for the plain `/mcp` before its notes map existed. The note store is now scoped per caller like the resolver, and the isolation suite probes a tenant that has written nothing.
+- **Review fixes:** `-store-import` of a tenant memory file works again; start-up flush directories are checked as one final set (`tenant=` clears one), and one directory spelled two ways (a link, another case on macOS) counts as one; the `MEMORY` name is refused on write only; a deleted tenant's memory is dropped on every replica and its rows at the next start; `-allowed-hosts` naming only this machine keeps local open mode; a refused map cell is not pulled again; memory files over 256 KiB are skipped, and skipped files are logged once.
+- **A map cell or map file can no longer replace or drop a tenant's memory.** With a store, `mem.<tenant>` labels belong to the store: `AddSnapshotBytes`, `AddSnapshot` and `RemoveSnapshotByLabel` refuse them (`internal/codegraph/engine/registry.go`).
+- **A tenant endpoint no longer offers `update_code_graph`.** One tenant's agent could re-index the shared maps every tenant reads (`cmd/xray/graph_tenants.go`).
+- **A store no longer opens writes on a public address.** With no token and no `-writable`, the plain `/mcp` offers no `remember` beyond loopback (`cmd/xray/graph_servesnapshots.go`).
+- **Local open mode needs no `-allowed-hosts`.** A loopback server that also accepts another Host (a reverse proxy) asks a token on tenant paths and hides tenant memory in the UI.
+- **Memory files: no `MEMORY` name, no symlinks.** A memory named `MEMORY` (any case) overwrote the index; a link in the flush directory sent writes and reads to its target. Both are refused, in the writer and in the directory sync (`internal/memfiles`).
+- **Two tenants cannot share or nest a flush directory**, and a file system root is refused (`internal/codegraph/access`). The tool handler and the sync of one directory now share one writer, so index lines are not lost. A server whose start-up flags give two tenants one directory refuses to start.
+- **Limits:** a 10 s header timeout and 2 min idle timeout on the server, a 1 MiB request body cap, and a 256 KiB cap on one note or memory.
+- **One bearer parser:** the tenant and admin endpoints accept the `Bearer` scheme in any case, like the outer layer. `-auth-token-file` with `-require-token` is refused at start instead of half-working.
+- A sync scan in flight when its tenant is deleted no longer recreates the tenant's memory map. A token whose hash two agents carry (a hand-made agent cell) authenticates as neither.
+- `tenant_delete` on `-store cells` drops the tenant from each agent in place, so a rotation another replica made at the same moment is kept and the old token does not work again (`internal/codegraph/cellstore`).
+- With more than one replica, `agent_rotate`, `agent_set_ttl` and `agent_grant` no longer write back a replica's stale copy of the agent record. A grant or an expiry change on one replica within the poll interval of a rotation on another used to restore the old token hash: the rotated-away token worked again and the new one stopped. The store now reads the record and writes it back in one step (a transaction in SQLite, the resource version in cells) and a change to an agent that no longer exists fails instead of creating it.
+- **A cell retired while `SeedAll` runs is no longer made active again by the list copy.** Since 2.13.0 (#133) `Store.Mirror` takes any unseen `resourceVersion` whatever its stamp, and `SeedAll` passed the `resourceVersion` of its list. A cell retired between the list and the mirror arrived as the stale list copy and came back `active`, at startup and when a replica takes the lease. `SeedAll` now mirrors list copies without a `resourceVersion`; only the reconcile, which reads the cell's latest cached state, passes it, so a GitOps restore still reaches the replicas. A cell retired during a start can still show as active until its own reconcile runs, as for any change made while the list is read.
+- `tenant_delete` removes the tenant's stored notes even when the serving pod never loaded its map. Before, notes written through another replica stayed in the store and came back to a tenant created again under the same key after a restart.
+- The chart with `replicaCount` above 1 no longer adds `--leader-elect`, the `--mesh-*` flags, the mesh Secret, the headless Service and the `leases` permission when it runs an `xray graph` mode (`serve`, `serve-snapshots`), which defines none of those flags and crash-looped on `flag provided but not defined: -leader-elect`. The memory server is unchanged.
+- The embedders' log lines show the input on a whole character. Since 2.13.0 the text sent to the embedder ends on a whole UTF-8 character, but the `text=` preview in the warning about a cut input was still cut on a byte, so Ukrainian or emoji text logged a broken last character.
+
+### Security
+- `golang.org/x/net` 0.62.0 in both modules.
+
+### Documentation
+- The README is organised around the three ways to run X-Ray: locally (the tenant memory server on loopback with a SQLite file, for coding agents), on Kubernetes (the memory server, or the tenant memory server on cells with agent tokens), and as a Go package. It says which of the two servers has voice, REST and OAuth and which has tenants. The specification has a section on the tenant memory server: store, tenants, agents and tokens, and its local and auth modes.
+
+## [2.13.0] - 2026-12-05
+
+### Added
+- **A voice session can follow links between memory cells.** The voice tool `get_memory_context` is the MCP tool of the same name: from an anchor cell it returns the cells it reaches over links (same `anchor` and `max_depth`, 3 hops by default and 8 at most, shared cells only, bodies compressed like `search_memory`'s, at most 20 cells per answer with a `truncated` flag when more matched). A document assistant whose sections link to the next one (`precedes`) no longer has to guess neighbour ids. It follows `voiceConfig.enabledTools` like the other read tools.
+
+### Fixed
+- Text cut for the embedder (the input cap, the query-cache key, and a code-graph doc section body) now ends on a whole UTF-8 character, so Ukrainian or emoji text is no longer left with a broken last character. The limits and the ASCII result are unchanged.
+- **The voice model is no longer told to call tools that do not exist.** After ADR-051 folded `get_pinned_items` and `get_agent_notes` into `fetch_memory` and `list_memory`, the pinned-items system-prompt line and the `upsert_memory` and `delete_memory` descriptions still named the old tools, so the model got `unknown tool` or guessed; the default voice system prompt named `get_memory_items`. They now name `fetch_memory` (no ids returns the pinned items) and `list_memory(kind="note")`. A test checks every tool name in the default prompt, prompt additions and tool descriptions is registered.
+- **The search docs and comments match the code.** The spec and the Graphiti plan no longer describe the removed cross-encoder reranker, and the search comments no longer say lexical-first (the default fuses both channels).
+- **ADR-016, ADR-019 and ADR-020 point to ADR-037** for the retired `agent_note` kind and for `scope`, which is `public` or `private`, not `global|domain|service`.
+- **A GitOps restore of a retired `MemoryCell` reaches the running replicas.** `Store.Mirror` dropped any incoming cell stamped older than the in-memory item, to protect a local change not yet written back. A cell retired by `supersede_memory`, `expire_memory` or `consolidate_memory apply=true`, then restored by Flux to its manifest (`active`, the manifest's older `updatedAt`), stayed retired in every running replica until it restarted. An item that holds no change of its own (its content is the last the cluster said) now takes a cell with a new `resourceVersion` whatever its stamp; a local change not yet written back stays protected. A caller of `Mirror` that sets no `Item.ResourceVersion` sees no change.
+
+## [2.12.1] - 2026-12-04
+
+### Changed
+- On a tenant path the tool descriptions, `get_graph_stats` counters and error messages name only the maps that tenant may see, and `/graph` with no map picks a visible one.
+- The live feed sends a search's query text only to subscribers that see every map; a subscriber limited to some tenants gets the hit nodes it may see without the text.
+
+## [2.12.0] - 2026-12-03
+
+### Added
+- **Multitenancy, notes in a store, and Claude Code memory as a map in `xray graph serve-snapshots` (ADR-069, ADR-070, ADR-071).** Opt-in: with no `-store-path` and no `-store` nothing changes.
+  - **Store.** `-store-path` keeps notes maps, tenants and agents in one SQLite file (folder `0700`, file `0600`), one row per note, loaded at start without embedding again; `-store-import` copies an existing notes file in once. `-store cells` keeps the same records as `MemoryCell` objects in Kubernetes, notes as `private` cells.
+  - **Tenants and agents.** `/mcp/t/<tenant>` serves a tenant, whose memory is the map `mem.<tenant>`, hidden from every other tenant. `/mcp/admin` creates tenants and agents while the server runs (`tenant_create`, `agent_create`, `agent_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete` and more). Only token hashes are stored; tokens expire (`-agent-token-ttl`, default 90d). A store with no working admin gets one at start, its token printed once.
+  - **Claude Code memory.** On a tenant path `remember` with a project and a name saves a memory and replaces it on a second save; a tenant's flush directory gets Claude Code's Markdown file and its `MEMORY.md` line, and is read back every `-memory-sync-interval`. A free note (`title`, `attrs`, `ttl`) works on the same path, so agents written for the plain endpoint run unchanged.
+  - **Local and cluster.** On loopback with no auth mode a client picks its tenant by path and needs no token. `-require-token` puts every route behind an agent token except `/healthz`; a browser signs in with a form at `/login` (the token in a POST body, a session id in the cookie). The UI and its live feed show each agent the shared maps and its own tenants' memory, and everything to an agent granted every tenant.
+  - **Maps in a cluster.** With `-store cells`, `mental_map` cells add maps inline (`data.graph`) or by a digest-pinned OCI reference (`data.graphRef`), pulled with the workload's Google identity or `-registry-pull-secret`.
+  - **Chart.** `extraVolumes`, `extraVolumeMounts` and `strategy`; `charts/xray/examples/values-snapshots-cells.yaml` runs the snapshot server in auth mode, internal only, with the embedder sidecar.
+
+### Changed
+- `-auth-token-file`: a browser signs in at `/login` instead of `/ui?token=`, and the cookie holds a session id, not the token.
+
+## [2.11.0] - 2026-12-02
+
+### Added
+- **The maps loaded by `--mental-maps-dir` have a graph page at `/v1/maps/`.** The server gave them to voice and MCP only, and its graph page lived in `xray graph serve-snapshots`, so a map loaded this way could not be looked at. `/v1/maps/` serves the same page, with the map selector, and its `projects`, `graph`, `node`, `search`, `version` and `metrics` endpoints, for every map in the registry, including maps carried in `MemoryCell`s. It sits under `/v1/` behind the same sign-in as the rest of the API (an unsigned browser is sent to sign in, a script gets 401), follows a path in `--public-url`, and is read-only. The About link and the live `/ws` stream are left out. Without `--mental-maps-dir` nothing changes.
+
+## [2.10.1] - 2026-11-21
+
+### Added
+- **`google:*@<domain>` in `--access-users` admits every Google account of `--google-domain` (ADR-066).** With `--access-admins` set only listed principals sign in, so a deployment could not admit its whole Workspace while naming the admins by address. The entry admits every account as a member and the admins stay named. It grants sign-in only: in `--access-admins`, or with a `*` anywhere else in an address, or for another domain, the server refuses to start with a message. It matches Google sessions only. Without it nothing changes.
+
+### Fixed
+- **The memory map no longer crashes the page when a recall lights cells.** The production build dropped `d3-transition`, so `selection.interrupt()` and `.transition()` did not exist and a hit threw `a.interrupt is not a function`. The map now imports `d3-transition` explicitly (`d3` is `sideEffects: false`), and it is a direct dependency of the UI.
+
 ## [2.10.0] - 2026-11-19
 
 ### Added

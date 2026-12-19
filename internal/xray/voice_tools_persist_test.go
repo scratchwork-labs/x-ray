@@ -10,9 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// voiceTool is the voice tool called name, in a session of userHash, a user
+// persistVoiceTool is the voice tool called name, in a session of userHash, a user
 // allowed to write, whose writes persist through syncer into namespace "ns".
-func voiceTool(t *testing.T, mem *MemoryStore, syncer *CellSyncer, userHash, name string) voiceToolDef {
+func persistVoiceTool(t *testing.T, mem *MemoryStore, syncer *CellSyncer, userHash, name string) voiceToolDef {
 	t.Helper()
 	tools := buildVoiceTools(mem, syncer, "ns", "user", userHash, []string{userHash}, nil, nil, 0, zerolog.Nop(),
 		func() []string { return nil }, &atomic.Bool{}, &atomic.Bool{}, make(chan struct{}))
@@ -33,7 +33,7 @@ func TestVoiceUpsert_Refused(t *testing.T) {
 	persistItems(t, fakeClient, mem, "kept")
 	before, cellsBefore := storeState(mem), cellState(t, fakeClient)
 
-	result, err := voiceTool(t, mem, syncer, user, "upsert_memory").handler(context.Background(),
+	result, err := persistVoiceTool(t, mem, syncer, user, "upsert_memory").handler(context.Background(),
 		map[string]any{"kind": "note", "scope": "private", "title": "Voice note", "content": "a note the cluster turns away"})
 
 	require.NoError(t, err)
@@ -47,7 +47,7 @@ func TestVoiceSave_Refused(t *testing.T) {
 	user := stableUserID("azure:user-a")
 	syncer, fakeClient := refusingCellSyncer(t, mem, refuseMode{Create: errRefusedByTest})
 
-	result, err := voiceTool(t, mem, syncer, user, "save_memory").handler(context.Background(),
+	result, err := persistVoiceTool(t, mem, syncer, user, "save_memory").handler(context.Background(),
 		map[string]any{"title": "Session", "content": "what this session decided", "kind": "episodic"})
 
 	require.NoError(t, err)
@@ -64,7 +64,7 @@ func TestVoiceDelete_Refused(t *testing.T) {
 	persistItems(t, fakeClient, mem, note)
 	before, cellsBefore := storeState(mem), cellState(t, fakeClient)
 
-	result, err := voiceTool(t, mem, syncer, user, "delete_memory").handler(context.Background(), map[string]any{"id": note})
+	result, err := persistVoiceTool(t, mem, syncer, user, "delete_memory").handler(context.Background(), map[string]any{"id": note})
 
 	require.NoError(t, err)
 	assert.Contains(t, result, `"error":"not saved:`)
@@ -83,7 +83,7 @@ func TestVoiceDelete_PrivateNoteNotAnnouncedToOthers(t *testing.T) {
 	owner, cancelOwner := mem.hub.Subscribe(user)
 	defer cancelOwner()
 
-	result, err := voiceTool(t, mem, syncer, user, "delete_memory").handler(context.Background(), map[string]any{"id": note})
+	result, err := persistVoiceTool(t, mem, syncer, user, "delete_memory").handler(context.Background(), map[string]any{"id": note})
 
 	require.NoError(t, err)
 	assert.Contains(t, result, `"status":"deleted"`)

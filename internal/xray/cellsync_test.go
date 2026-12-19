@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -695,4 +696,219 @@ func refusingCellSyncer(t *testing.T, mem *MemoryStore, mode refuseMode) (*CellS
 		},
 	})
 	return NewCellSyncer(refusing, mem, zerolog.Nop()), fakeClient
+}
+
+// TestMirrorCell_TakesGitOpsRestoreOfRetiredCell: a retired cell that a GitOps
+// controller restores to its manifest (active, the manifest's older updatedAt,
+// a new resourceVersion) is active again in the running store.
+func TestMirrorCell_TakesGitOpsRestoreOfRetiredCell(t *testing.T) {
+	mem := NewMemoryStore()
+	manifest := func(rv string) *mcell.MemoryCell {
+		c := privateCell("doc-1", "", "policy text")
+		c.Spec.Scope = "public"
+		c.Spec.Kind = "stable_fact"
+		c.Spec.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+		c.ResourceVersion = rv
+		return c
+	}
+	require.True(t, mem.MirrorCell(manifest("1")))
+	item, _ := mem.Expire("doc-1")
+	require.NotNil(t, item)
+	retired := manifest("2")
+	retired.Spec.Status = "stale"
+	assert.False(t, mem.MirrorCell(retired), "the write of the retire coming back")
+
+	assert.True(t, mem.MirrorCell(manifest("3")), "the restore must reach the store")
+	require.NotNil(t, mem.GetItem("doc-1"))
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
+}
+
+// retireThenGitOpsRestore drives the real path: manifest cells reach the store
+// and the cluster, retire retires them in the store, every changed cell is
+// written by Persist and read back by the watch, then Flux restores each
+// manifest (active, its original updatedAt, a new resourceVersion).
+func retireThenGitOpsRestore(t *testing.T, retire func(*MemoryStore) []*MemoryItem, ids ...string) (*MemoryStore, *mcell.MemoryCell) {
+	t.Helper()
+	// Persist stamps whole seconds, so keep the retire and its write in one
+	// second: the written cell is then stamped before the in-memory item.
+	for time.Now().Nanosecond() > 300_000_000 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	mem := NewMemoryStore()
+	syncer := NewCellSyncer(c, mem, zerolog.Nop())
+
+	manifest := func(id string) mcell.MemoryCellSpec {
+		return mcell.MemoryCellSpec{
+			ID: id, Kind: "stable_fact", Scope: "public", Subject: "policy", Title: "Access policy",
+			Content: "Access to production requires a ticket, an approver and a time limit.",
+			Status:  "active", UpdatedAt: metav1.NewTime(time.Now().Add(-time.Hour)),
+		}
+	}
+	get := func(id string) *mcell.MemoryCell {
+		cell := &mcell.MemoryCell{}
+		require.NoError(t, c.Get(ctx, k8stypes.NamespacedName{Namespace: "ns", Name: cellResourceName(id)}, cell))
+		return cell
+	}
+	for _, id := range ids {
+		cell := &mcell.MemoryCell{Spec: manifest(id)}
+		cell.Name, cell.Namespace = cellResourceName(id), "ns"
+		require.NoError(t, c.Create(ctx, cell))
+		mem.MirrorCell(get(id))
+	}
+
+	for _, it := range retire(mem) {
+		require.NoError(t, syncer.Persist(ctx, it, "ns"))
+		mem.MirrorCell(get(it.ID))
+	}
+
+	var last *mcell.MemoryCell
+	restored := 0
+	for _, id := range ids {
+		it := mem.GetItem(id)
+		require.NotNil(t, it)
+		if it.Status == "active" {
+			continue // a keeper stays active
+		}
+		restored++
+		cell := get(id)
+		cell.Spec = manifest(id)
+		require.NoError(t, c.Update(ctx, cell))
+		last = get(id)
+		assert.True(t, mem.MirrorCell(last), "the restore of %s must reach the store", id)
+		assert.Equal(t, "active", mem.GetItem(id).Status, id)
+	}
+	require.NotZero(t, restored, "the scenario must retire a cell")
+	return mem, last
+}
+
+// TestMirrorCell_TakesGitOpsRestoreOfSupersededCell: supersede_memory retires
+// the old cell and writes a new one; Flux restores the old manifest.
+func TestMirrorCell_TakesGitOpsRestoreOfSupersededCell(t *testing.T) {
+	mem, restored := retireThenGitOpsRestore(t, func(m *MemoryStore) []*MemoryItem {
+		changed, _, msg := m.Supersede(context.Background(), "doc-1", "doc-2", "stable_fact", "public",
+			"Access policy v2", "Access to production requires two approvers.", "policy", "high", nil)
+		require.Empty(t, msg)
+		return changed
+	}, "doc-1")
+
+	// A restart: a fresh store mirroring the restored cell serves it too.
+	fresh := NewMemoryStore()
+	require.True(t, fresh.MirrorCell(restored))
+	assert.Equal(t, "active", fresh.GetItem("doc-1").Status)
+	_ = mem
+}
+
+// TestMirrorCell_TakesGitOpsRestoreOfConsolidatedCell: consolidate_memory
+// apply=true retires the duplicates; Flux restores their manifests.
+func TestMirrorCell_TakesGitOpsRestoreOfConsolidatedCell(t *testing.T) {
+	mem, _ := retireThenGitOpsRestore(t, func(m *MemoryStore) []*MemoryItem {
+		report, changed, _ := m.ConsolidateMemory("policy", true)
+		require.Equal(t, 1, report.Superseded)
+		return changed
+	}, "doc-1", "doc-2")
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
+}
+
+// TestSeedAll_AListTakenBeforeARetireDoesNotResurrectTheCell: SeedAll lists the
+// cells at its start while live updates run (at startup and when a replica
+// takes the lease). A cell retired in between arrives late as the stale list
+// copy, with a resourceVersion the store has not seen and an older stamp; it
+// must not make the cell active again. Only the watch path takes a restore.
+func TestSeedAll_AListTakenBeforeARetireDoesNotResurrectTheCell(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	var staleList []mcell.MemoryCell
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := cl.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if l, ok := list.(*mcell.MemoryCellList); ok && staleList != nil {
+				l.Items = staleList // the list as it was taken before the retire
+			}
+			return nil
+		},
+	}).Build()
+	mem := NewMemoryStore()
+	syncer := NewCellSyncer(c, mem, zerolog.Nop())
+
+	cell := &mcell.MemoryCell{Spec: mcell.MemoryCellSpec{
+		ID: "doc-1", Kind: "stable_fact", Scope: "public", Subject: "policy", Title: "Access policy",
+		Content: "Access to production requires a ticket.", Status: "active",
+		UpdatedAt: metav1.NewTime(time.Now().Add(-time.Hour)),
+	}}
+	cell.Name, cell.Namespace = cellResourceName("doc-1"), "ns"
+	require.NoError(t, c.Create(ctx, cell))
+	key := k8stypes.NamespacedName{Namespace: "ns", Name: cell.Name}
+	req := ctrl.Request{NamespacedName: key}
+
+	_, err := syncer.Reconcile(ctx, req) // the watch delivers the manifest
+	require.NoError(t, err)
+	listed := &mcell.MemoryCellList{}
+	require.NoError(t, c.List(ctx, listed, client.InNamespace("ns")))
+	staleList = listed.Items // SeedAll's list, taken now
+
+	item, _ := mem.Expire("doc-1")
+	require.NotNil(t, item) // the retire, here
+	retired := &mcell.MemoryCell{}
+	require.NoError(t, c.Get(ctx, key, retired))
+	retired.Spec.Status = "stale"
+	retired.Spec.UpdatedAt = metav1.NewTime(time.Now())
+	require.NoError(t, c.Update(ctx, retired)) // its write, a new resourceVersion
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "stale", mem.GetItem("doc-1").Status)
+
+	require.NoError(t, syncer.SeedAll(ctx, "ns")) // the stale list copy arrives late
+	assert.Equal(t, "stale", mem.GetItem("doc-1").Status, "the stale list copy must not resurrect the cell")
+}
+
+// TestReconcile_TakesGitOpsRestoreOfRetiredCell: the restore reaches the store
+// through the reconcile, the path that passes the resourceVersion. A retire is
+// written and read back, then Flux puts the manifest back (active, its older
+// updatedAt, a new resourceVersion); the next reconcile must make it active.
+func TestReconcile_TakesGitOpsRestoreOfRetiredCell(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcell.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	mem := NewMemoryStore()
+	syncer := NewCellSyncer(c, mem, zerolog.Nop())
+
+	manifest := mcell.MemoryCellSpec{
+		ID: "doc-1", Kind: "stable_fact", Scope: "public", Subject: "policy", Title: "Access policy",
+		Content: "Access to production requires a ticket.", Status: "active",
+		UpdatedAt: metav1.NewTime(time.Now().Add(-time.Hour)),
+	}
+	cell := &mcell.MemoryCell{Spec: manifest}
+	cell.Name, cell.Namespace = cellResourceName("doc-1"), "ns"
+	require.NoError(t, c.Create(ctx, cell))
+	key := k8stypes.NamespacedName{Namespace: "ns", Name: cell.Name}
+	req := ctrl.Request{NamespacedName: key}
+	_, err := syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	item, _ := mem.Expire("doc-1")
+	require.NotNil(t, item) // the retire and its write
+	retired := &mcell.MemoryCell{}
+	require.NoError(t, c.Get(ctx, key, retired))
+	retired.Spec.Status = "stale"
+	retired.Spec.UpdatedAt = metav1.NewTime(time.Now())
+	require.NoError(t, c.Update(ctx, retired))
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "stale", mem.GetItem("doc-1").Status)
+
+	restored := &mcell.MemoryCell{}
+	require.NoError(t, c.Get(ctx, key, restored))
+	restored.Spec = manifest // Flux puts the manifest back
+	require.NoError(t, c.Update(ctx, restored))
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status, "the restore must reach the store through the reconcile")
 }

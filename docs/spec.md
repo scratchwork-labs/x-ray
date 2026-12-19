@@ -1,10 +1,10 @@
 # X-Ray
 
-An **agentic memory substrate** for local and **Kubernetes-native** use. It holds two kinds of memory behind one **MCP** endpoint: authored memory, typed items that agents and people write and that live as `MemoryCell` custom resources, and derived memory, a graph of code, documentation and manifests built from files that already exist. Both are searched by keyword and by meaning, and served over MCP, **REST** and **Gemini Live voice**. One Go binary. It runs no model-driven background work: consolidating memory is the job of the agent that uses it.
+An **agentic memory substrate** for local and **Kubernetes-native** use. It holds two kinds of memory behind one **MCP** endpoint: authored memory, typed items that agents and people write and that live as `MemoryCell` custom resources, and derived memory, a graph of code, documentation and manifests built from files that already exist. Both are searched by keyword and by meaning. One Go binary with two servers: the **memory server** (`xray serve`) serves them over MCP, **REST** and **Gemini Live voice** with GitHub, Entra or Google sign-in, and the **tenant memory server** (`xray graph serve-snapshots`) serves code maps and one private memory per tenant over MCP, locally on a SQLite file or in a cluster with agent tokens ([Tenant memory server](#tenant-memory-server)). It runs no model-driven background work: consolidating memory is the job of the agent that uses it.
 
 ## Architecture
 
-X-Ray is one binary that holds two kinds of memory. The **memory server** holds authored memory: items that agents and people write, kept as `MemoryCell` objects. `xray graph` holds derived memory: a graph of code, documentation and Kubernetes manifests, rebuilt from sources that already exist. The server reads the same snapshots, so one endpoint answers `search_memory` and `search_graph` ([Code graph](#code-graph)). Either half runs without the other, on a laptop or in a cluster.
+X-Ray is one binary that holds two kinds of memory. The **memory server** holds authored memory: items that agents and people write, kept as `MemoryCell` objects. `xray graph` holds derived memory: a graph of code, documentation and Kubernetes manifests, rebuilt from sources that already exist. The server reads the same snapshots, so one endpoint answers `search_memory` and `search_graph` ([Code graph](#code-graph)). Either half runs without the other, on a laptop or in a cluster. The tenant memory server is described in its own section ([Tenant memory server](#tenant-memory-server)); the rest of this specification is the memory server unless it says otherwise.
 
 Data crosses three boundaries: from clients into the HTTP and MCP servers, from the server to the Kubernetes API through a controller-runtime cache, and from the server to model providers for embeddings and voice. With a cluster, the `MemoryCell` objects are the store. Without one, the server runs on process memory alone and warns at start.
 
@@ -28,7 +28,7 @@ Data crosses three boundaries: from clients into the HTTP and MCP servers, from 
 ### Out of scope
 
 - Model-driven background work. The server makes no model call except to embed text and to hold a voice session. Consolidation, summarising and generalising belong to the agent, which writes the result back with `upsert_memory`.
-- Anything beyond the API and the web UI it serves: sign-in providers other than GitHub, Microsoft Entra and Google, and tenant switching ([Web UI](#web-ui)).
+- Anything beyond the API and the web UI it serves: sign-in providers other than GitHub, Microsoft Entra and Google, and tenant switching in the memory server's UI ([Web UI](#web-ui)); tenants live in the tenant memory server.
 
 ## Memory model
 
@@ -148,7 +148,7 @@ The score is a bonus for the whole query in the title, a graded match per token 
 
 ### Semantic rank
 
-The query is embedded and compared to the HNSW index by cosine similarity. The default model is `gemini-embedding-001` at 128 dimensions, from Vertex AI (`--gcp-project`) or any OpenAI-compatible endpoint (`--embedding-endpoint`). Input is cut to 8000 bytes unless `--embedding-max-input-chars` says otherwise. That is a bound, not a fit: bytes per token vary with the text, and a dense input under it can still exceed the model's window. `--embedding-max-input-tokens` is the window (0, the default, means unknown; nomic-embed-text-v2-moe reads 512): an input over it is cut, when it is sent, to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp `POST /tokenize`), because llama.cpp refuses an over-window input instead of truncating it. Text with fewer bytes than the window is never counted. When the endpoint cannot count (an OpenAI-compatible gateway with no `/tokenize`, or a failing tokenizer), the byte-capped text is sent with a warning and the server's answer decides; a 404 or 405 from `/tokenize` turns counting off for the life of the process. Vertex AI truncates on its side and ignores the flag. `--semantic-score-gap` drops results more than a given cosine gap below the top hit.
+The query is embedded and compared to the HNSW index by cosine similarity. The default model is `gemini-embedding-001` at 128 dimensions, from Vertex AI (`--gcp-project`) or any OpenAI-compatible endpoint (`--embedding-endpoint`; for one that checks credentials, `EMBEDDING_API_KEY` is sent as `Authorization: Bearer`, and `EMBEDDING_HEADERS` adds any other headers as `name=value,name=value` with percent-encoded values, the format of `OTEL_EXPORTER_OTLP_HEADERS`, e.g. `x-litellm-api-key=sk-…`; both go to that origin only, never to a redirect target; a malformed value or a header that would break the request is refused when the embedder is built: `xray graph` commands exit, `xray serve` logs it and runs without semantic memory and, with `--mental-maps-dir`, without the code-graph tools; a non-200 response body or the error object of a 200, quoted in an error, has the credentials masked and is cut to 512 bytes on a character boundary, and a failed request's error shows the endpoint without userinfo or query; Vertex AI mode ignores both with a warning). Input is cut to 8000 bytes unless `--embedding-max-input-chars` says otherwise. That is a bound, not a fit: bytes per token vary with the text, and a dense input under it can still exceed the model's window. `--embedding-max-input-tokens` is the window (0, the default, means unknown; nomic-embed-text-v2-moe reads 512): an input over it is cut, when it is sent, to the longest prefix that fits, counted by the endpoint's own tokenizer (llama.cpp `POST /tokenize`), because llama.cpp refuses an over-window input instead of truncating it. Text with fewer bytes than the window is never counted. When the endpoint cannot count (an OpenAI-compatible gateway with no `/tokenize`, or a failing tokenizer), the byte-capped text is sent with a warning and the server's answer decides; a 404 or 405 from `/tokenize` turns counting off for the life of the process. Vertex AI truncates on its side and ignores the flag. `--semantic-score-gap` drops results more than a given cosine gap below the top hit.
 
 A cell is embedded as its kind, scope, subject, title and content joined by spaces, cut to 1800 bytes on a character boundary (the batch limit of a local embedder is 2048 tokens, and a longer input is rejected outright). The store knows its embedding dimension and refuses a vector or a query of another length. If a search's whole top window is rejected on lookup, because every hit is a cell deleted or retired on another replica and still indexed here, the search ranks every cell exactly instead, so the cells that qualify are not starved. The embedding and index phases of each semantic search are reported separately as `xray.memory.search.phase.duration`.
 
@@ -158,11 +158,11 @@ The two lists are combined by reciprocal rank, `1/(60+rank)` summed over the lis
 
 ### Shaping
 
-The fused pool, over-fetched to four times the limit (at most 60), is shaped before it is cut. Near-duplicate facts of the four kinds above collapse to the best-ranked one, which reports how many it absorbed in `collapsed`. The pool is then re-ranked: each item scores its rank times a boost of 1.7 for an active watch item that has not expired, times a mild recency factor that falls from 1 to 0.85 with a seven-day half-life. It reorders close results; it does not override relevance. `--search-recall-shaping=false` returns the fused order. When a cross-encoder is installed it orders the pool in place of the re-rank.
+The fused pool, over-fetched to four times the limit (at most 60), is shaped before it is cut. Near-duplicate facts of the four kinds above collapse to the best-ranked one, which reports how many it absorbed in `collapsed`. The pool is then re-ranked: each item scores its rank times a boost of 1.7 for an active watch item that has not expired, times a mild recency factor that falls from 1 to 0.85 with a seven-day half-life. It reorders close results; it does not override relevance. `--search-recall-shaping=false` returns the fused order.
 
 Kind-filtered semantic search scans the items of that kind exactly instead of asking the graph for nearest neighbours and dropping the wrong kinds, which returned nothing for a kind that is a small share of the store. Query embeddings are cached in a bounded LRU, so a repeated search does not call the embedder again.
 
-Searches scope to a subject and also return public items with no subject. The store also has opt-in hooks for one-hop link expansion, source collapse and a cross-encoder rerank; they are Go calls for programs that embed the package, with no flag or chart value.
+Searches scope to a subject and also return public items with no subject. The store also has opt-in hooks for one-hop link expansion and source collapse; they are Go calls for programs that embed the package, with no flag or chart value.
 
 ### Result limits
 
@@ -280,7 +280,7 @@ Every route under `/v1` needs a session except the sign-in routes, `/v1/version`
 | GitHub sign-in | `--github-client-id`, `--github-client-secret`; `--github-org` restricts access to an organisation and `--github-team` to a team |
 | Microsoft Entra sign-in | `--azure-client-id`, `--azure-client-secret`, `--azure-tenant-id` |
 | Google sign-in | `--google-client-id`, `--google-client-secret`, `--google-domain` (Workspace domain, matched on the ID token `hd` claim) |
-| Access by principal | `--access-users` and `--access-admins` (or `ACCESS_USERS`, `ACCESS_ADMINS`) take `google:<address>`, `github:<numeric user id>` or `azure:<object id>`. With either list set, only listed principals sign in, checked at sign-in, on every session use and at `/authorize`; an admin also gets the write scope. An invalid list stops the server at start (ADR-066) |
+| Access by principal | `--access-users` and `--access-admins` (or `ACCESS_USERS`, `ACCESS_ADMINS`) take `google:<address>`, `google:*@<domain>` (users list only: sign-in, never admin), `github:<numeric user id>` or `azure:<object id>`. With either list set, only listed principals sign in, checked at sign-in, on every session use and at `/authorize`; an admin also gets the write scope. An invalid list stops the server at start (ADR-066) |
 | Session | A 24-hour `xray_session` cookie. The same token is accepted as `Authorization: Bearer`, and on a WebSocket upgrade as a subprotocol, because a browser cannot set headers on that handshake |
 | Session to another origin | A login may hand its token to a UI on a different host through `?ui=<origin>`, only for origins in `--ui-callback-origins`. Empty by default |
 | MCP, shared secret | A Secret named by `--mcp-token-secret`, key `token`. Full scope |
@@ -307,7 +307,7 @@ Each session reads the `system_configuration` cell at its start, so edits apply 
 | sessionResumption | Resume the upstream session on a GoAway or a dropped connection; overrides `--voice-session-resumption` when set |
 | contextTriggerTokens, contextTargetTokens | Turn on context window compression: the trigger (5000-128000) and, below it, the size the window is cut to; they override `--voice-context-trigger-tokens` and `--voice-context-target-tokens` when the trigger is set |
 
-The voice tools are `search_memory`, `list_memory`, `get_memory`, `fetch_memory`, `recent_memory`, `upsert_memory`, `save_memory`, `delete_memory` and `end_session`. Voice writes are private to the user. In voice, `get_memory` also returns the graph's regions with their item counts and, for items tagged `doc:<id>`, documents, sections and up to 50 titles (ADR-035). When a map is loaded the graph tools are available to the model too.
+The voice tools are `search_memory`, `list_memory`, `get_memory`, `get_memory_context`, `fetch_memory`, `recent_memory`, `upsert_memory`, `save_memory`, `delete_memory` and `end_session`. `get_memory_context` is the MCP tool of the same name: the same `anchor` and `max_depth`, the same depth caps, shared cells only, at most 20 cells per answer (`truncated` and `total` say when more matched); pass the id of a cell found by search, since a subject or a title fragment can match many cells. Voice writes are private to the user. In voice, `get_memory` also returns the graph's regions with their item counts and, for items tagged `doc:<id>`, documents, sections and up to 50 titles (ADR-035). When a map is loaded the graph tools are available to the model too.
 
 ### Session longevity
 
@@ -429,8 +429,8 @@ These are served by `xray graph serve` and `serve-snapshots`, and by the memory 
 |---|---|---|
 | search_graph | `query`, `limit`, `map` | Find code and manifests by meaning |
 | search_graph_docs | `query`, `limit`, `map` | Find documentation prose by meaning |
-| get_graph_node | `qn` | The full body of one node and its relations both ways: `calls`, `called_by`, `imports` |
-| get_graph_impact | `seeds`, `depth`, `max_nodes` | The blast radius of changing symbols |
+| get_graph_node | `qn`, `relations_only` | The full body of one node and its relations both ways: `calls`, `called_by`, `imports`. `relations_only` leaves the body out |
+| get_graph_impact | `seeds`, `depth`, `max_nodes`, `direction`, `exclude_tests` | The blast radius of changing symbols. `direction` is `both` (default), `callers` or `callees`; a one-way walk returns each symbol with its kind, file, line and the node it was reached through, and says whether the list is complete |
 | get_graph_risk | `qn`, `depth`, `max_nodes` | LOW, MEDIUM or HIGH change risk for one symbol |
 | get_graph_stats | `map` | Node and edge counts, languages, embedded count, router summary |
 | list_skills, get_skill | none, `name` | Operating procedures carried as document nodes in a map |
@@ -443,7 +443,7 @@ Three more tools keep short notes of what was asked, answered and decided, so a 
 | Tool | Arguments | Does |
 |---|---|---|
 | remember | `text`, `title`, `attrs`, `ttl` | Write one note, embedded and persisted at once. It expires after `-memory-ttl` (7 days) unless `ttl` says otherwise (`30d`, `24h`, `never`). A note about a record a map holds carries `about=<title or handle>` |
-| recall | `query`, `limit` | Read notes back, newest first or ranked by `query`. A single-word query returns notes tagged `about` that word first. Each reply says that notes are what people said and not the record |
+| recall | `query`, `limit` | Read notes back, newest first or ranked by `query`: a BM25 order over the notes and the cosine order are fused by reciprocal rank. Notes with the same text come back once, and `copies` says how many more there are. A single-word query returns notes tagged `about` that word first. Each reply says that notes are what people said and not the record |
 | forget | `qn` | Remove one note. Refuses anything that is not a note in the notes map |
 
 Expired notes are swept on read and hourly. These notes are separate from `MemoryCell` memory ([Memory model](#memory-model)): they are not typed, scoped or shared through the cluster, and they live in a snapshot file.
@@ -463,6 +463,46 @@ The memory server's own access rules ([Access](#access)) apply when it serves ma
 ### In a cluster
 
 Two ways to run maps. The memory server takes them as cells that carry a graph or point at one in a registry (`data.graphRef`), or as files in `--mental-maps-dir`; it needs that flag, even for an empty directory, to turn the map registry on. There is one chart. A maps image is a scratch image holding the snapshots under `/maps`; the build target never pushes it.
+
+## Tenant memory server
+
+`xray graph serve-snapshots` is the second server in the binary. It serves code maps from snapshots and, given a store, keeps notes, tenants and agents (ADR-069, ADR-070, ADR-071). It runs no voice, no REST `/v1` and no OAuth: the caller is a tenant path on loopback, or an agent token. It runs locally on a SQLite file, or on Kubernetes on `MemoryCell` objects (`charts/xray/examples/values-snapshots-cells.yaml`).
+
+### Store
+
+| Flag | Store |
+|---|---|
+| `-store-path <file>` | SQLite (pure Go, no cgo). The folder is created `0700` and the file `0600`. Notes serve from memory; the file is read once at start and written on every change. `-store-import` copies notes maps from their snapshot files on the first start |
+| `-store cells` | `MemoryCell` objects in `-store-namespace` (default the pod's namespace). A note cell is always `private`. Maps come from `mental_map` cells, inline or a digest-pinned OCI `graphRef`, read every `-map-cells-interval` (30 s) |
+| neither | Notes are written into their snapshot files in `-snapshot-dir`; there are no tenants or agents |
+
+The stores are not encrypted. `-snapshot-key` and `-snapshot-recipient` encrypt snapshot files with age, not the store.
+
+### Tenants
+
+A tenant is a name. Its memory is the notes map `mem.<tenant>`, served at `/mcp/t/<tenant>` with `remember`, `recall` and `forget`, beside the read tools over the shared maps; `update_code_graph` is not served there. Agents that share a tenant share its memory, and an agent of another tenant cannot read it: a request with no token, or a wrong or expired one, answers 401 on any tenant path, and a valid token gets the same 404 for an unknown tenant and for one it is not granted, and errors, map lists and the UI name only the maps the caller can see.
+
+`-memory-flush-dir <tenant>=<dir>` writes the tenant's memories as Claude Code's Markdown memory files under `<dir>` and reads the directory back every `-memory-sync-interval` (10 s), so a file edited outside X-Ray reaches the map. `remember` with `project` and `name` saves one Claude Code memory and replaces it on a second save; with neither it saves a free note. `-tenants` creates tenants at start; normally they are created while the server runs.
+
+### Agents and tokens
+
+An agent is a record: a name, the SHA-256 of its token, its tenant grants (a list, or `*` for all), an admin flag and an expiry. The token is shown once, when the agent is created or rotated, and never stored. A new token lasts `-agent-token-ttl` (90 days) unless its creator names a ttl or `never`.
+
+A store with no working admin gets the agent `admin` at start, and its token is printed once to stderr. Later starts change nothing while an admin works. `xray graph agent-token -store-path <file> -admin` makes an admin from the command line.
+
+An admin agent's token opens `/mcp/admin`: `tenant_list`, `tenant_create`, `tenant_delete`, `tenant_set_flush_dir`, `agent_list`, `agent_create`, `agent_grant`, `agent_revoke_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete`.
+
+### Modes
+
+| Mode | When | Callers |
+|---|---|---|
+| Local open | A loopback `-addr` (the default `127.0.0.1:8085`) and no `-require-token` | The path names the tenant and no token is asked. The UI shows every map and every tenant's memory. The plain `/mcp` serves the shared maps and notes, not tenant memory |
+| Auth | `-require-token` | Every route but `/healthz` needs an agent token. `/mcp/t/<tenant>` needs a grant for that tenant, `/mcp/admin` the admin flag, the plain `/mcp` and `/metrics` an agent granted `*` |
+| Shared token | Another address with `-auth-token-file` | One bearer token for every route. Tenant memory is hidden from the UI |
+
+On a loopback address only `localhost`, `127.0.0.1` and `::1` are accepted as `Host` (`-allowed-hosts` adds names). On any address a browser request from another origin is refused (`-allowed-origins` adds origins).
+
+In auth mode a browser signs in at `/login`: the token goes in a POST body, never a URL, and the cookie `xray_session` holds a random session id, never the token. A session lasts 12 hours and is checked against the token's hash on every request, so a rotated or deleted agent is signed out at once; `POST /logout` ends it. A session opens the UI only: `/mcp/t/` and `/mcp/admin` always need the bearer token. The UI and its live feed show an agent the shared maps and the memory of its tenants, and an agent granted `*` everything; the feed drops the query text for an agent that does not see every map.
 
 ## Retention
 
@@ -503,7 +543,7 @@ Flags set the baseline. The configuration cell and the chart's `values.yaml` ove
 | Group | Flags |
 |---|---|
 | Listeners | `--http-address` :8080, `--mcp-address` :8083, `--metrics-address` :9090, `--namespace` xray, `--log-level` info |
-| Embeddings | `--embedding-endpoint`, `--embedding-model` gemini-embedding-001, `--embedding-dims` 128, `--embedding-max-input-chars`, `--embedding-max-input-tokens` 0, `--gcp-project`, `--gcp-location` europe-west4, `--semantic-score-gap` |
+| Embeddings | `--embedding-endpoint` (credentials: env `EMBEDDING_API_KEY`, `EMBEDDING_HEADERS`), `--embedding-model` gemini-embedding-001, `--embedding-dims` 128, `--embedding-max-input-chars`, `--embedding-max-input-tokens` 0, `--gcp-project`, `--gcp-location` europe-west4, `--semantic-score-gap` |
 | Search | `--search-lexical-shortcircuit`, `--search-recall-shaping` true, `--memory-write-dedup` true, `--headroom-content-limit`, `--mcp-search-memory-max-limit`, `--mcp-list-memory-max-limit`, `--mcp-recent-memory-max-limit` |
 | Maps | `--mental-maps-dir`, `--mental-maps-snapshot-key`, `--registry-pull-secret`, `--mental-maps-route-fanout` 1, `--mental-maps-ttl-min` 0 |
 | Graph server | `xray graph serve-snapshots`: `-snapshot-dir`, `-addr` 127.0.0.1:8085, `-writable`, `-memory-map` session, `-memory-ttl` 7d, `-skills-map` skills, `-graph-ttl-min` 0, `-route-fanout` 1, `-embedding-endpoint` http://localhost:8090, `-embedding-model` nomic, `-embedding-dims` 256, `-embedding-max-input-chars` 8192, `-embedding-max-input-tokens` 0, `-snapshot-key`, `-auth-token-file`, `-allowed-hosts`, `-allowed-origins`. `serve` takes `-repo` and listens on 127.0.0.1:8084 |
@@ -518,7 +558,7 @@ Flags set the baseline. The configuration cell and the chart's `values.yaml` ove
 
 | Value | Effect |
 |---|---|
-| replicaCount | 1. Above 1 the chart adds `--leader-elect` and the mesh (a generated certificate Secret, a headless Service, the `leases` permission) |
+| replicaCount | 1. Above 1 the chart adds `--leader-elect` and the mesh (a generated certificate Secret, a headless Service, the `leases` permission); not when `args` run an `xray graph` mode (`serve`, `serve-snapshots`), which has neither |
 | leaderElect, mesh.enabled, mesh.port | Turn the leader election or the mesh on with one replica; the mesh port (8085) |
 | namespace | A namespace dedicated to X-Ray: the server may list and watch every Secret in it |
 | publicURL | Passed as `--public-url` |

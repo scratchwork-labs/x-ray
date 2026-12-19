@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/genai"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore"
 )
 
 // ── ConfigWatcher ─────────────────────────────────────────────────────────────
@@ -657,5 +659,73 @@ func TestDocumentTitle(t *testing.T) {
 		{[]string{"Doc: Scope", "Doc: Scope"}, "Doc: Scope"},
 	} {
 		assert.Equal(t, c.want, documentTitle(c.titles, "doc:x"), c.titles)
+	}
+}
+
+// ── model-visible tool names ──────────────────────────────────────────────────
+
+// TestVoiceModelText_NamesOnlyRegisteredTools guards the text the voice model
+// reads (system-prompt additions and every tool and parameter description)
+// against naming a tool the session does not register. ADR-051 folded
+// get_pinned_items and get_agent_notes into fetch_memory and list_memory; a
+// model told to call a tool that is gone gets "unknown tool" back.
+func TestVoiceModelText_NamesOnlyRegisteredTools(t *testing.T) {
+	s := newTestStore()
+	userHash := stableUserID("azure:user-a")
+	var ph atomic.Bool
+	tools := buildVoiceTools(s, nil, "", "user-a", userHash, []string{userHash}, nil, nil, 0, zerolog.Nop(), func() []string { return nil }, &ph, &atomic.Bool{}, make(chan struct{}))
+	registered := map[string]bool{}
+	for _, n := range toolNames(tools) {
+		registered[n] = true
+	}
+
+	var texts []string
+	texts = append(texts, pinnedItemsPrompt("The user"), defaultVoiceSystemPrompt())
+	_, errMsg := s.Upsert(context.Background(), "", "note", "private", "a note", "body", userHash, "", "", nil, nil)
+	require.Empty(t, errMsg)
+	texts = append(texts, (&VoiceManager{memory: s}).userRecall(userHash))
+
+	// Allowed snake_case words: the registered tool names, the parameter names
+	// and enum values of those tools, and the memory kinds of the vocabulary.
+	allowed := map[string]bool{}
+	for n := range registered {
+		allowed[n] = true
+	}
+	voc := memstore.BaseVocabulary()
+	for _, k := range append(append(append([]string(nil), voc.Writable...), voc.Searchable...), voc.Rejected...) {
+		allowed[k] = true
+	}
+	var addSchema func(sc *genai.Schema)
+	addSchema = func(sc *genai.Schema) {
+		if sc == nil {
+			return
+		}
+		texts = append(texts, sc.Description)
+		for _, e := range sc.Enum {
+			allowed[e] = true
+		}
+		for name, p := range sc.Properties {
+			allowed[name] = true
+			addSchema(p)
+		}
+		addSchema(sc.Items)
+	}
+	for _, tl := range tools {
+		texts = append(texts, tl.decl.Description)
+		addSchema(tl.decl.Parameters)
+	}
+
+	wordRe := regexp.MustCompile(`[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+`)
+	for _, text := range texts {
+		for _, word := range wordRe.FindAllString(text, -1) {
+			assert.True(t, allowed[word], "model-visible text has %q, which is not a registered voice tool, a parameter of one, or a memory kind: %q", word, text)
+		}
+	}
+
+	// ADR-051 folded these into fetch_memory and list_memory.
+	for _, gone := range []string{"get_pinned_items", "get_agent_notes", "get_memory_items"} {
+		for _, text := range texts {
+			assert.NotContains(t, text, gone)
+		}
 	}
 }

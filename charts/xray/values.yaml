@@ -1,14 +1,26 @@
 replicaCount: 1
 
+# Extra volumes and mounts for the xray container, rendered as given. They carry
+# a file the server reads, such as the hash of the first admin's token from a
+# Secret (see examples/values-snapshots-cells.yaml).
+# Deployment update strategy, rendered as given; empty = the Kubernetes default
+# (rolling). On a node with no room for a second pod, use {type: Recreate}.
+strategy: {}
+
+extraVolumes: []
+extraVolumeMounts: []
+
 # Elect one replica, with a Kubernetes Lease, for the work that must run once
 # (sweeps that delete expired memory, cell write-backs; ADR-068). On by itself
-# when replicaCount is above 1; set true to elect with a single replica.
+# when replicaCount is above 1 and the server is the memory server (`xray serve`,
+# not an `xray graph` mode); set true to elect with a single replica.
 leaderElect: false
 
 # The replica mesh (ADR-068): replicas share their counters, daily token spend,
 # logins, OAuth client registrations and authorization codes over mutual TLS, with
 # a self-signed certificate the chart generates. On by itself when replicaCount is
-# above 1; set enabled to run it with one replica.
+# above 1 and the server is the memory server (not an `xray graph` mode);
+# set enabled to run it with one replica.
 mesh:
   enabled: false
   port: 8085
@@ -155,6 +167,13 @@ embedding:
   # --embedding-endpoint at localhost and OVERRIDES endpoint/model/gcpProject here.
   # gcpProject/gcpLocation remain set so Gemini Live voice still has a GCP project.
   endpoint: ""
+  # Secret with the endpoint's credentials, for one that checks them; both keys optional:
+  #   EMBEDDING_API_KEY  sent as "Authorization: Bearer <key>" (LiteLLM, vLLM, llama.cpp --api-key, OpenRouter)
+  #   EMBEDDING_HEADERS  other headers as name=value,name=value (e.g. x-litellm-api-key=sk-..., api-key=... for Azure)
+  # Sent to the endpoint's origin only. Empty = none. The default args point --embedding-endpoint at the
+  # sidecar (localhost:8090): for a gateway, set sidecar.enabled=false and --embedding-endpoint in args.
+  # The Secret is read at start: roll the Deployment after rotating it.
+  secretName: ""
   model: "nomic-embed-text"
   gcpProject: "YOUR_GCP_PROJECT"
   gcpLocation: "europe-west4"
@@ -174,7 +193,7 @@ embedding:
   # egress at startup, no re-download on reschedule, and it works air-gapped. To
   # use another model, build your own image the same way and set `image` and
   # `--model`, or serve embeddings elsewhere and set sidecar.enabled=false with
-  # embedding.endpoint.
+  # --embedding-endpoint in args (embedding.endpoint is not read by the templates).
   sidecar:
     enabled: true
     image: ghcr.io/triageagent-dev/nomic-embed:v1.18.1-4ccc0ff

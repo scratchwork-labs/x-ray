@@ -51,6 +51,7 @@ func usage() string {
 
   serve-snapshots   serve read tools from pre-built graph snapshots
   servicemap        build a service-dependency graph from a catalog
+  agent-token       mint or revoke an agent's token for a tenant endpoint of serve-snapshots
   update <file>...  incrementally re-index changed files in a running server
   status            print graph stats from a running server
   build             force a full reindex in a running server
@@ -60,7 +61,8 @@ func usage() string {
                     -server URL to ask a running server instead
   impact <qn>...    blast radius of changing symbols, straight from the map's
                     snapshot (no server) — -snapshot-dir d ($XRAY_SNAPSHOT_DIR,
-                    else ~/.xray-maps), -depth n, -max-nodes n, -snapshot-key
+                    else ~/.xray-maps), -depth n, -max-nodes n, -direction
+                    both|callers|callees, -exclude-tests, -snapshot-key
   services <snap>   derive a service map from a code map's snapshot (images,
                     deployments, gRPC and HTTP clients resolved through config)
                     — -format catalog|triage, -truth file, -o file
@@ -91,6 +93,8 @@ func runGraph(argv []string) {
 		err = runDump(rest)
 	case "servicemap":
 		err = runServiceMap(rest)
+	case "agent-token":
+		err = runAgentToken(rest)
 	case "serve-snapshots":
 		err = runServeSnapshots(rest)
 	case "update", "status", "build":

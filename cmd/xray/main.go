@@ -36,7 +36,9 @@ import (
 	msengine "github.com/triageagent-dev/x-ray/v2/internal/codegraph/engine"
 	msindex "github.com/triageagent-dev/x-ray/v2/internal/codegraph/index"
 	graphmcp "github.com/triageagent-dev/x-ray/v2/internal/codegraph/mcpserver"
+	"github.com/triageagent-dev/x-ray/v2/internal/codegraph/viewer"
 	arconfig "github.com/triageagent-dev/x-ray/v2/internal/config"
+	"github.com/triageagent-dev/x-ray/v2/internal/embedclient"
 	"github.com/triageagent-dev/x-ray/v2/internal/observability"
 	"github.com/triageagent-dev/x-ray/v2/internal/version"
 	"github.com/triageagent-dev/x-ray/v2/internal/webui"
@@ -149,7 +151,7 @@ func main() {
 	flag.StringVar(&mcpTokenSecret, "mcp-token-secret", "", "k8s Secret name containing MCP Bearer token (key: token)")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level (trace, debug, info, warn, error)")
 	flag.StringVar(&namespace, "namespace", "xray", "Kubernetes namespace")
-	flag.StringVar(&embedEndpoint, "embedding-endpoint", "", "OpenAI-compatible embedding endpoint (enables HNSW semantic memory)")
+	flag.StringVar(&embedEndpoint, "embedding-endpoint", "", "OpenAI-compatible embedding endpoint (enables HNSW semantic memory); credentials: env EMBEDDING_API_KEY (sent as a Bearer token) and EMBEDDING_HEADERS (name=value,…)")
 	flag.StringVar(&embedModel, "embedding-model", "gemini-embedding-001", "Embedding model name")
 	flag.IntVar(&embedDims, "embedding-dims", 128, "Reduced output dimensionality (Vertex AI native, or gateway via OpenAI \"dimensions\" param for MRL models; 0 = model default)")
 	flag.IntVar(&embedMaxInputChars, "embedding-max-input-chars", 0, "Hard cap on embed input length in chars before the API call (0 = default 8000, ~2000 tokens). Set below the model's token window × ~4 for small-context gateway/sidecar models; bytes per token vary with the text, so this is a bound, and --embedding-max-input-tokens is the fit.")
@@ -198,8 +200,8 @@ func main() {
 	flag.StringVar(&googleClientID, "google-client-id", "", "Google OAuth client ID")
 	flag.StringVar(&googleClientSecret, "google-client-secret", "", "Google OAuth client secret")
 	flag.StringVar(&googleDomain, "google-domain", "", "Required Google Workspace domain (the ID token's hd claim) for access")
-	flag.StringVar(&accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), github:<numeric user id>, azure:<Entra object id>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
-	flag.StringVar(&accessAdmins, "access-admins", "", "Comma-separated principals, in the same forms as --access-users, granted the admin interface (MCP token, voice writes); they may also sign in")
+	flag.StringVar(&accessUsers, "access-users", "", "Comma-separated principals that may sign in, with any provider: google:<address> (in --google-domain), google:*@<domain> (every account of --google-domain), github:<numeric user id>, azure:<Entra object id>. With this or --access-admins set, only listed principals sign in; with neither, anyone the provider admits")
+	flag.StringVar(&accessAdmins, "access-admins", "", "Comma-separated principals, in the same forms as --access-users except google:*@<domain>, granted the admin interface (MCP token, voice writes); they may also sign in")
 	flag.BoolVar(&webUI, "ui", true, "Serve the embedded web UI at / (when this binary was built with one)")
 	flag.BoolVar(&dev, "dev", false, "Dev mode: disable auth requirement and allow all CORS origins")
 	flag.BoolVar(&allowAnyUser, "allow-any-user", false, "Let any GitHub account (no --github-org), any Entra account (no --azure-tenant-id) or any Google account (no --google-domain) sign in. Without it the server refuses to start with a provider and no restriction")
@@ -342,7 +344,7 @@ func main() {
 			memory = xray.NewMemoryStore()
 		} else {
 			embedder.SetMaxInputTokens(embedMaxInputTokens)
-			log.Info().Str("endpoint", embedEndpoint).Str("project", gcpProject).Str("model", embedModel).Float64("score_gap", semanticScoreGap).Bool("lexical_shortcircuit", searchLexicalShortCircuit).Msg("HNSW semantic memory enabled")
+			log.Info().Str("endpoint", embedclient.Display(embedEndpoint)).Str("project", gcpProject).Str("model", embedModel).Float64("score_gap", semanticScoreGap).Bool("lexical_shortcircuit", searchLexicalShortCircuit).Msg("HNSW semantic memory enabled")
 			memory = xray.NewMemoryStoreWithEmbedder(embedder, logger)
 			memory.SetSemanticScoreGap(float32(semanticScoreGap))
 			memory.SetLexicalShortCircuit(searchLexicalShortCircuit)
@@ -671,6 +673,15 @@ func main() {
 		xray.WithBasePath(xray.BasePath(publicURL)))
 	if meshInst != nil {
 		srv.JoinMesh(meshInst, meshSelf) // a sign-in may complete on any replica
+	}
+
+	// The maps loaded by --mental-maps-dir (and any carried in MemoryCells) get a
+	// browser graph page at /v1/maps/, behind the same sign-in as the API.
+	if memMapsDeps != nil {
+		if maps, ok := memMapsDeps.Resolver.(viewer.Maps); ok {
+			srv.SetMaps(viewer.Handler(srv.MapsPrefix(), maps, *memMapsDeps, version.Version))
+			log.Info().Str("path", srv.MapsPrefix()).Msg("mental maps graph page enabled")
+		}
 	}
 
 	if gcpProject != "" || geminiAPIKey != "" {

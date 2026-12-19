@@ -49,7 +49,7 @@ bin/xray graph serve-snapshots -snapshot-dir ~/.xray-maps
 
 One `serve-snapshots` process serves many maps. A search with no `map` is routed by meaning to the best-matching one. `-writable` lets the server edit a worked copy, flush it back on eviction and shutdown, and keep agent notes (below).
 
-**In the memory server.** `xray --mental-maps-dir <dir>` loads the same snapshots into the memory server, so one endpoint answers both `search_memory` and `search_graph`, and the voice layer gets code tools. A `MemoryCell` that carries a graph in `data.graph` registers as a map without a restart. For a graph too large for a cell (about 480 nodes), `data.graphRef` holds a digest-pinned OCI reference instead, say a `make maps-image` image, and the server pulls it, with the credentials of `--registry-pull-secret` for a private registry, and registers the same way. An encrypted snapshot opens with `--mental-maps-snapshot-key`. Cell: `kind: mental_map`, `subject: <map label>`, `data: {graphRef: {mime: text/plain, bytes: "ghcr.io/you/maps@sha256:..."}}`.
+**In the memory server.** `xray --mental-maps-dir <dir>` loads the same snapshots into the memory server, so one endpoint answers both `search_memory` and `search_graph`, and the voice layer gets code tools. A `MemoryCell` that carries a graph in `data.graph` registers as a map without a restart. For a graph too large for a cell (about 480 nodes), `data.graphRef` holds a digest-pinned OCI reference instead, say a `make maps-image` image, and the server pulls it, with the credentials of `--registry-pull-secret` for a private registry, and registers the same way. An encrypted snapshot opens with `--mental-maps-snapshot-key`. The maps have a graph page at `/v1/maps/` (the `/ui` page with its map selector), behind the same sign-in as the API. Cell: `kind: mental_map`, `subject: <map label>`, `data: {graphRef: {mime: text/plain, bytes: "ghcr.io/you/maps@sha256:..."}}`.
 
 **Maps image.** `make maps-image MAPS="a b"` packs snapshots into a local OCI image tarball (a scratch image with `/maps/*.graph.gob.gz`). Push it to a registry and point a `mental_map` cell at it by digest (`data.graphRef`): the memory server pulls it and registers the map. The target never pushes; it prints the command to do so.
 
@@ -69,13 +69,13 @@ All read tools carry the read-only, non-destructive and idempotent annotations. 
 |---|---|---|
 | `search_graph` | `query`, `limit`, `map` | Find code and manifests by meaning |
 | `search_graph_docs` | `query`, `limit`, `map` | Find documentation prose by meaning |
-| `get_graph_node` | `qn` | Full body of one node and its relations both ways (`calls`, `called_by`, `imports`) |
-| `get_graph_impact` | `seeds`, `depth`, `max_nodes` | Blast radius of changing symbols |
+| `get_graph_node` | `qn`, `relations_only` | Full body of one node and its relations both ways (`calls`, `called_by`, `imports`); `relations_only` leaves the body out |
+| `get_graph_impact` | `seeds`, `depth`, `max_nodes`, `direction`, `exclude_tests` | Blast radius of changing symbols; `direction` `callers` or `callees` walks one way and returns each symbol with its file, line and the node it was reached through |
 | `get_graph_risk` | `qn`, `depth`, `max_nodes` | LOW, MEDIUM or HIGH change-risk for one symbol |
 | `get_graph_stats` | `map` | Node and edge counts, languages, embedded count, router summary |
 | `list_skills`, `get_skill` | none, `name` | Operating procedures carried as `Doc` nodes in a map |
 | `update_code_graph` | `paths` | Re-index changed files |
-| `recall` | `query`, `limit` | Read agent notes back, newest first or ranked by `query` |
+| `recall` | `query`, `limit` | Read agent notes back, newest first or ranked by `query` (keyword and meaning together); notes with the same text come back once, with `copies` |
 | `remember` | `text`, `title`, `attrs`, `ttl` | Write one note into the notes map; it expires after `-memory-ttl` (7 days) unless `ttl` says otherwise. Needs `-writable` |
 | `forget` | `qn` | Remove one note. Refuses anything that is not a note. Needs `-writable` |
 
@@ -87,7 +87,7 @@ Both servers listen on loopback unless told otherwise (`127.0.0.1:8084` for `ser
 
 - **Host.** On a loopback address only `localhost`, `127.0.0.1` and `::1` are accepted; `-allowed-hosts` adds names. This stops a web page from rebinding its own hostname to the loopback address and driving the server from the browser.
 - **Origin.** A browser request from another origin is refused unless it is in `-allowed-origins`. MCP clients, curl and the hook send no Origin and pass.
-- **Token.** `-auth-token-file` (or `$XRAY_AUTH_TOKEN_FILE`) requires `Authorization: Bearer <token>`. Without it nobody is asked for a credential, so a server given a wider `-addr` logs a warning.
+- **Token.** `-auth-token-file` (or `$XRAY_AUTH_TOKEN_FILE`) requires `Authorization: Bearer <token>`. A browser signs in at `/login` with the token in a form (a POST body, never a URL) and gets a session cookie that holds a random id, not the token. Without it nobody is asked for a credential, so a server given a wider `-addr` logs a warning.
 
 ```bash
 openssl rand -hex 32 > ~/.config/xray/token
@@ -96,6 +96,31 @@ export XRAY_AUTH_TOKEN=$(cat ~/.config/xray/token)   # read by the hook and upda
 ```
 
 `update_code_graph` and `POST /update` index only files inside a served repository. A path that leaves one, through `../` or a symlinked directory the build did not follow, comes back in `unowned` and is never read.
+
+## Tenants and Claude Code memory
+
+`serve-snapshots` can keep notes, tenants and agents in a store and serve one memory per tenant (ADR-069, ADR-070, ADR-071). Nothing changes without `-store-path` or `-store`.
+
+| | Local | Cluster |
+|---|---|---|
+| Store | `-store-path ~/.xray/xray.db` (SQLite, `0600`) | `-store cells` (MemoryCells in the namespace) |
+| Who is the caller | The path: `/mcp/t/<tenant>`, no token (loopback, no `-require-token`) | An agent token, `-require-token` on every route but `/healthz` |
+| Tenant memory | Map `mem.<tenant>`, written to Claude Code's files with a flush directory | Map `mem.<tenant>` as `private` cells |
+| UI | Every map, tenant memory included | Sign in at `/login`; an agent sees the shared maps and its tenants' memory, an agent granted `*` sees all |
+| Maps | `-snapshot-dir` | `mental_map` cells, inline or a digest-pinned OCI `graphRef` |
+
+```bash
+# Local: Claude Code's memory as tenant cc, written to and read back from its files
+bin/xray graph serve-snapshots -snapshot-dir ~/.xray-maps -writable \
+  -store-path ~/.xray/xray.db -tenants cc -memory-flush-dir cc=$HOME/.claude/projects
+claude mcp add --transport http xray-memory http://127.0.0.1:8085/mcp/t/cc
+```
+
+Tenants and agents are records, changed while the server runs through the admin tools at `/mcp/admin` (an admin agent's token): `tenant_create`, `tenant_set_flush_dir`, `agent_create` (the token is shown once), `agent_grant`, `agent_rotate`, `agent_set_ttl`, `agent_delete`. Only a token's hash is stored, and tokens expire (`-agent-token-ttl`, default `90d`). A store with no working admin gets the agent `admin` at start, its token printed once to stderr. `xray graph agent-token -store-path ... -admin` makes one from the command line.
+
+On a tenant path `remember` with `project` and `name` saves a Claude Code memory and replaces it on a second save; with neither it saves a free note, as on the plain `/mcp`. Agents that share a tenant share its memory; an agent in another tenant cannot see it.
+
+In a cluster, `charts/xray/examples/values-snapshots-cells.yaml` runs this server in auth mode, internal only, with the embedder sidecar; read the first admin's token from the pod's log after the first start.
 
 ## Command line
 

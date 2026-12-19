@@ -12,6 +12,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -47,12 +48,13 @@ type projectEntry struct {
 	// quietly turn a protected catalog into a readable file on the volume.
 	encrypted bool
 
-	mu         sync.RWMutex
-	ixr        *Indexer // nil when evicted; holds THIS project's own graph+index+HNSW
-	loaded     bool
-	dirty      bool // in-memory graph has edits not yet flushed to the snapshot
-	notesOnly  bool // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
-	lastAccess time.Time
+	mu          sync.RWMutex
+	ixr         *Indexer // nil when evicted; holds THIS project's own graph+index+HNSW
+	loaded      bool
+	dirty       bool // in-memory graph has edits not yet flushed to the snapshot
+	notesOnly   bool // the resident graph holds Memory nodes and nothing else: an agent-notes map, swept for expired notes
+	storeBacked bool // the map lives in the registry's NotesStore, not in a snapshot file: flush writes rows
+	lastAccess  time.Time
 }
 
 // Registry holds every registered project and routes resolves to the right one.
@@ -68,6 +70,7 @@ type Registry struct {
 	snapshotDir string        // where a map created at runtime (Remember) is written; set by SetSnapshotDir
 	keys        SnapshotKeys  // opens encrypted snapshots, keeps them encrypted on flush; a recipient encrypts all writes (SetSnapshotKeys)
 	memoryTTL   time.Duration // lifetime of a note that names none; mcpserver.DefaultMemoryTTL unless SetMemoryTTL says otherwise, negative = never
+	notesStore  NotesStore    // when set, notes maps persist as rows here instead of in files (ADR-071)
 	sweepMu     sync.Mutex    // serializes expiry sweeps so two searches finding the same dead note rebuild once, not twice
 	logger      zerolog.Logger
 
@@ -144,6 +147,17 @@ func (r *Registry) checkFingerprint(h *SnapshotHeader, src string) error {
 // body: the entry starts evicted (ixr=nil) carrying only its routing vector; the
 // graph is read on first Resolve. A fingerprint mismatch is rejected here.
 func (r *Registry) AddSnapshot(path string) error {
+	return r.addSnapshotFile(path, true)
+}
+
+// ErrReservedLabel is returned for a map that would take a tenant's memory label.
+var ErrReservedLabel = errors.New("map label is reserved for tenant memory")
+
+// addSnapshotFile registers a snapshot file. At start-up (atStart) a mem.*
+// file may register, so -store-import can copy a file-held tenant memory into
+// the store; DropUnstoredTenantMaps then removes any that did not land there.
+// At run time (the directory watcher) a mem.* file is refused (audit T3).
+func (r *Registry) addSnapshotFile(path string, atStart bool) error {
 	keys := r.snapshotKeys()
 	h, err := ReadSnapshotHeaderWith(path, keys)
 	if err != nil {
@@ -158,6 +172,9 @@ func (r *Registry) AddSnapshot(path string) error {
 	if err := r.checkFingerprint(h, path); err != nil {
 		return err
 	}
+	if !atStart && r.reservedLabel(h.Label) {
+		return fmt.Errorf("snapshot %s, label %q: %w", path, h.Label, ErrReservedLabel)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// A loaded entry backed by this very file keeps its worked copy: the write
@@ -169,6 +186,11 @@ func (r *Registry) AddSnapshot(path string) error {
 	// An entry that is not loaded is replaced as before, so an external rebuild
 	// still takes effect; a loaded map rebuilt externally is picked up on its
 	// next evict/reload.
+	if e := r.entries[h.Label]; e != nil && e.storeBacked {
+		// The store holds this map; a file of the same label is an older copy.
+		r.logger.Info().Str("project", h.Label).Str("path", path).Msg("snapshot file ignored: the notes store holds this map")
+		return nil
+	}
 	if e := r.entries[h.Label]; e != nil && e.snapshotPath == path {
 		e.mu.Lock()
 		resident := e.loaded && e.ixr != nil
@@ -214,9 +236,26 @@ func (r *Registry) AddSnapshot(path string) error {
 // arg, never by a bare query. A synthesis failure is non-fatal: the map still
 // registers and remains reachable by exact label.
 func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
+	return r.addSnapshotBytes(ctx, b, false)
+}
+
+// reservedLabel reports whether label belongs to the notes store: with a store,
+// mem.<tenant> is a tenant's memory, and no map file or map cell may register,
+// replace or remove it (ADR-069).
+func (r *Registry) reservedLabel(label string) bool {
+	r.mu.RLock()
+	hasStore := r.notesStore != nil
+	r.mu.RUnlock()
+	return hasStore && strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), TenantLabelPrefix)
+}
+
+func (r *Registry) addSnapshotBytes(ctx context.Context, b []byte, fromStore bool) error {
 	h, err := ReadSnapshotHeaderFromWith(bytes.NewReader(b), r.snapshotKeys())
 	if err != nil {
 		return err
+	}
+	if !fromStore && r.reservedLabel(h.Label) {
+		return fmt.Errorf("label %q: %w", h.Label, ErrReservedLabel)
 	}
 	if err := r.checkFingerprint(h, "<memory:"+h.Label+">"); err != nil {
 		return err
@@ -239,6 +278,9 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if e := r.entries[h.Label]; !fromStore && e != nil && e.storeBacked {
+		return fmt.Errorf("map %q is held by the notes store: %w", h.Label, ErrReservedLabel)
+	}
 	r.entries[h.Label] = &projectEntry{
 		label:         h.Label,
 		repoPath:      h.RepoPath,
@@ -260,7 +302,13 @@ func (r *Registry) AddSnapshotBytes(ctx context.Context, b []byte) error {
 func (r *Registry) RemoveSnapshotByLabel(label string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.entries[label]; ok {
+	if e, ok := r.entries[label]; ok {
+		if e.storeBacked {
+			// A store-held map (a tenant's memory) leaves only through the
+			// store: a map cell that names it must not drop it.
+			r.logger.Warn().Str("project", label).Msg("not de-registered: the notes store holds this map")
+			return
+		}
 		delete(r.entries, label)
 		r.logger.Info().Str("project", label).Msg("de-registered snapshot")
 	}
@@ -274,6 +322,11 @@ func (r *Registry) RemoveSnapshotByPath(path string) {
 	defer r.mu.Unlock()
 	for label, e := range r.entries {
 		if e.snapshotPath == path {
+			if e.storeBacked {
+				// The store holds this map; the file was only a copy (or a
+				// stranger at its path). Its removal drops nothing.
+				return
+			}
 			delete(r.entries, label)
 			r.logger.Info().Str("project", label).Str("path", path).Msg("deregistered snapshot (file removed)")
 			return
@@ -303,7 +356,7 @@ func (r *Registry) Labels() []string {
 func (r *Registry) Resolve(ctx context.Context, mapName, query string) ([]mcpserver.Resolved, error) {
 	// Fast path: an exact label match needs no embedding.
 	if mapName != "" {
-		if e := r.entry(mapName); e != nil {
+		if e := r.entry(mapName); e != nil && labelVisible(ctx, e.label) {
 			r.stats.recordExplicitRoute()
 			res, err := r.load(ctx, e)
 			if err != nil {
@@ -346,6 +399,9 @@ func (r *Registry) Resolve(ctx context.Context, mapName, query string) ([]mcpser
 		if len(picked) >= fanout {
 			break
 		}
+		if !labelVisible(ctx, e.label) {
+			continue
+		}
 		picked = append(picked, routedEntry{e: e, score: 1})
 	}
 	semantic := len(picked) < fanout
@@ -357,6 +413,9 @@ func (r *Registry) Resolve(ctx context.Context, mapName, query string) ([]mcpser
 		for _, re := range r.rankBySummary(qv) {
 			if len(picked) >= fanout {
 				break
+			}
+			if !labelVisible(ctx, re.e.label) {
+				continue
 			}
 			if !hasEntry(picked, re.e) {
 				picked = append(picked, re)
@@ -401,7 +460,7 @@ func (r *Registry) ResolveByQN(ctx context.Context, qn string) (mcpserver.Resolv
 		label = qn[:i]
 	}
 	e := r.entry(label)
-	if e == nil {
+	if e == nil || !labelVisible(ctx, e.label) {
 		return mcpserver.Resolved{}, fmt.Errorf("no snapshot for project %q (from qn %q)", label, qn)
 	}
 	return r.load(ctx, e)
@@ -467,7 +526,12 @@ func (r *Registry) ownerOf(abs string) *projectEntry {
 // entry is not loaded. Clears the dirty flag on success.
 func (r *Registry) flush(ctx context.Context, e *projectEntry) error {
 	if !r.writable {
-		return nil // read-only snapshot dir (e.g. OCI image volume): never write back
+		e.mu.RLock()
+		stored := e.storeBacked
+		e.mu.RUnlock()
+		if !stored {
+			return nil // read-only snapshot dir (e.g. OCI image volume): never write back
+		}
 	}
 	e.mu.Lock()
 	if !e.loaded || e.ixr == nil || !e.dirty {
@@ -476,7 +540,11 @@ func (r *Registry) flush(ctx context.Context, e *projectEntry) error {
 	}
 	ixr := e.ixr
 	label, path, wasEncrypted := e.label, e.snapshotPath, e.encrypted
+	stored := e.storeBacked
 	e.mu.Unlock()
+	if stored {
+		return r.flushToStore(ctx, e)
+	}
 
 	// The write policy is SnapshotKeys.WriteRecipient: a map that arrived
 	// encrypted is re-encrypted (to the recipient if one is set, else to the
@@ -632,12 +700,12 @@ func hasEntry(es []routedEntry, e *projectEntry) bool {
 // sorted order — so /ui has something to show without an explicit selector.
 func (r *Registry) ResolveMap(ctx context.Context, label string) (mcpserver.Resolved, error) {
 	if label == "" {
-		if labels := r.Labels(); len(labels) > 0 {
+		if labels := r.LabelsVisible(ctx); len(labels) > 0 {
 			label = labels[0]
 		}
 	}
 	e := r.entry(label)
-	if e == nil {
+	if e == nil || !labelVisible(ctx, e.label) {
 		return mcpserver.Resolved{}, fmt.Errorf("no snapshot for project %q", label)
 	}
 	return r.load(ctx, e)
@@ -663,12 +731,17 @@ type ProjectInfo struct {
 
 // ProjectList returns every registered project with its current residency,
 // sorted by label — feeds the /projects endpoint and the UI's project selector.
-func (r *Registry) ProjectList() []ProjectInfo {
+func (r *Registry) ProjectList() []ProjectInfo { return r.ProjectListWhere(nil) }
+
+// ProjectListWhere is ProjectList for the maps visible accepts (nil accepts all).
+func (r *Registry) ProjectListWhere(visible func(label string) bool) []ProjectInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	labels := make([]string, 0, len(r.entries))
 	for l := range r.entries {
-		labels = append(labels, l)
+		if visible == nil || visible(l) {
+			labels = append(labels, l)
+		}
 	}
 	sort.Strings(labels)
 	out := make([]ProjectInfo, 0, len(labels))
@@ -725,7 +798,10 @@ func (r *Registry) load(ctx context.Context, e *projectEntry) (mcpserver.Resolve
 	if err != nil {
 		return res, err
 	}
-	if r.writable {
+	e.mu.RLock()
+	stored := e.storeBacked
+	e.mu.RUnlock()
+	if r.writable || stored {
 		if n, err := r.sweepExpired(ctx, e, time.Now()); err != nil {
 			r.logger.Warn().Err(err).Str("map", e.label).Msg("memory: expiry sweep failed")
 		} else if n > 0 {
@@ -911,7 +987,7 @@ func (r *Registry) WatchDir(ctx context.Context, dir string) error {
 					return
 				}
 				delete(timers, path)
-				if err := r.AddSnapshot(path); err != nil {
+				if err := r.addSnapshotFile(path, false); err != nil {
 					r.logger.Warn().Err(err).Str("path", path).Msg("watch: failed to (re)register snapshot")
 				}
 			case err, ok := <-w.Errors:
@@ -944,7 +1020,9 @@ func (r *Registry) evictIdle() {
 
 	for _, e := range entries {
 		e.mu.RLock()
-		idleEnough := e.loaded && now.Sub(e.lastAccess) > r.ttl
+		// A notes map held in the store is not evicted: its in-memory copy is the
+		// only complete one until it reloads from rows, and it is small.
+		idleEnough := e.loaded && !e.storeBacked && now.Sub(e.lastAccess) > r.ttl
 		e.mu.RUnlock()
 		if !idleEnough {
 			continue
@@ -1005,13 +1083,18 @@ func (r *Registry) Metrics() map[string]any {
 }
 
 // Status reports per-project residency for an optional read-only status endpoint.
-func (r *Registry) Status() map[string]any {
+func (r *Registry) Status() map[string]any { return r.StatusWhere(nil) }
+
+// StatusWhere is Status for the maps visible accepts (nil accepts all).
+func (r *Registry) StatusWhere(visible func(label string) bool) map[string]any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	projects := make([]map[string]any, 0, len(r.entries))
 	labels := make([]string, 0, len(r.entries))
 	for l := range r.entries {
-		labels = append(labels, l)
+		if visible == nil || visible(l) {
+			labels = append(labels, l)
+		}
 	}
 	sort.Strings(labels)
 	for _, l := range labels {
@@ -1060,4 +1143,24 @@ func cosine32(a, b []float32) float32 {
 		return 0
 	}
 	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))
+}
+
+// DropUnstoredTenantMaps removes every mem.* map the notes store does not
+// hold: after start-up import, a tenant's memory lives in the store or not at
+// all, so a file cannot stand in for it. It returns the labels dropped.
+func (r *Registry) DropUnstoredTenantMaps() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notesStore == nil {
+		return nil
+	}
+	var out []string
+	for label, e := range r.entries {
+		if !e.storeBacked && strings.HasPrefix(strings.ToLower(label), TenantLabelPrefix) {
+			delete(r.entries, label)
+			out = append(out, label)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
