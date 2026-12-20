@@ -77,6 +77,13 @@ type MemoryStore struct {
 	pubMu sync.Mutex
 	shown map[string]struct{}
 
+	// pending holds the ids a write tool has changed and not yet settled (see
+	// CellSyncer: lockCellWrites's release clears it). Only a store with a syncer
+	// tracks it (trackPending).
+	pendingMu    sync.Mutex
+	pending      map[string]struct{}
+	trackPending bool
+
 	// instance is the identity of this instance, written as the Subject of a
 	// private item, whose owner is its user: tag. Empty for a single-instance
 	// server.
@@ -110,6 +117,7 @@ func newMemoryStore(embedder *index.Embedder, logger zerolog.Logger) *MemoryStor
 		logger:    logger,
 		hub:       hub.New(nil),
 		shown:     make(map[string]struct{}),
+		pending:   make(map[string]struct{}),
 	}
 	if embedder != nil {
 		s.cells = index.NewCellStore(embedder, logger)
@@ -668,6 +676,31 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 	return UpsertResult{ID: res.ID, Status: status, Item: viewOf(res), Snapshot: snap}, ""
 }
 
+// notePending records that a write tool has changed id and not yet settled it.
+func (s *MemoryStore) notePending(id string) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.trackPending {
+		s.pending[id] = struct{}{}
+	}
+}
+
+// writePending reports whether a write tool has changed id and not yet settled it.
+func (s *MemoryStore) writePending(id string) bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	_, ok := s.pending[id]
+	return ok
+}
+
+// settleWrites ends the pending state of every id: the write tool that changed
+// them has persisted or undone them.
+func (s *MemoryStore) settleWrites() {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	clear(s.pending)
+}
+
 // snapshotGap and forgetGap are seams for tests that put another actor into the
 // gap between a change of the store and the step that follows it: the snapshot of
 // the change, the announcement of a removal. Nil in production.
@@ -679,6 +712,7 @@ var (
 // snapshot is the record that takes c back. Call it before the vector index
 // is changed for the item, so Vector is the one the item had before.
 func (s *MemoryStore) snapshot(c memstore.Change) ItemSnapshot {
+	s.notePending(c.After.ID)
 	if snapshotGap != nil {
 		snapshotGap()
 	}

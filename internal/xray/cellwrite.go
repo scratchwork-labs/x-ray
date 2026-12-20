@@ -31,7 +31,10 @@ func lockCellWrites(s *CellSyncer) (unlock func()) {
 		return func() {}
 	}
 	s.writeMu.Lock()
-	return s.writeMu.Unlock
+	return func() {
+		s.memory.settleWrites()
+		s.writeMu.Unlock()
+	}
 }
 
 // persistCell writes it to the cluster under cellWriteTimeout.

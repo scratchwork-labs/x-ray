@@ -479,7 +479,9 @@ func main() {
 
 			// Register the reconciler.
 			if err := syncer.SetupWithManager(mgr); err != nil {
-				logger.Warn().Err(err).Msg("CellSyncer controller setup failed")
+				// Nothing would reconcile the cells a write tool undoes, nor read the
+				// requests it queues, so the server does not run without it.
+				logger.Fatal().Err(err).Msg("CellSyncer controller setup failed")
 			}
 
 			// Dedicated informer for the system_configuration MemoryCell — isolated from

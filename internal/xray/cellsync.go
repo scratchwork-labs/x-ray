@@ -91,6 +91,9 @@ type CellSyncer struct {
 }
 
 func NewCellSyncer(c client.Client, memory *MemoryStore, logger zerolog.Logger) *CellSyncer {
+	memory.pendingMu.Lock()
+	memory.trackPending = true
+	memory.pendingMu.Unlock()
 	return &CellSyncer{
 		Client: c,
 		memory: memory,
@@ -201,15 +204,16 @@ func (s *CellSyncer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := s.Get(ctx, req.NamespacedName, cell); err != nil {
 		if apierrors.IsNotFound(err) {
 			// Deleted, here or on another replica: drop the cell from the indexes.
-			// Not while a write tool is between its change of the store and the
-			// settling of its persist: the item may be one that write made, whose
-			// cell is on its way, and the write settles it. Look again shortly.
-			if !s.writeMu.TryLock() {
-				return ctrl.Result{RequeueAfter: pendingWriteRetry}, nil
-			}
-			defer s.writeMu.Unlock()
+			// Not an item a write tool has changed and not yet settled: it may be
+			// the item that write made, whose cell is on its way, and the write
+			// settles it. Look again shortly. Any other item goes now, whatever
+			// writes are queued.
 			s.idsMu.Lock()
 			id, known := s.ids[req.Name]
+			if known && s.memory.writePending(id) {
+				s.idsMu.Unlock()
+				return ctrl.Result{RequeueAfter: pendingWriteRetry}, nil
+			}
 			delete(s.ids, req.Name)
 			s.idsMu.Unlock()
 			if known {
@@ -557,6 +561,11 @@ func (s *CellSyncer) markIndexed(ctx context.Context, cell *mcell.MemoryCell) er
 func (s *CellSyncer) Persist(ctx context.Context, it *MemoryItem, namespace string) error {
 	name := cellResourceName(it.ID)
 	now := metav1.Now()
+	// A create and a delete of the cell may reach the controller as one reconcile
+	// that never sees the cell: its delete is applied to this id all the same.
+	s.idsMu.Lock()
+	s.ids[name] = it.ID
+	s.idsMu.Unlock()
 
 	existing := &mcell.MemoryCell{}
 	err := s.Get(ctx, k8stypes.NamespacedName{Namespace: namespace, Name: name}, existing)

@@ -82,7 +82,7 @@ type stressWorld struct {
 	recreate      atomic.Bool    // a tool recreates a forgotten item as a private one
 	privSnapsMu   sync.Mutex
 	privSnaps     []ItemSnapshot
-	retries       sync.WaitGroup
+	retries       atomic.Int64 // retries scheduled and not yet delivered
 	superseded    atomic.Int64
 	privRecreated atomic.Int64
 	echoed        atomic.Int64
@@ -201,7 +201,7 @@ func (w *stressWorld) reconcile(name string) {
 		// The reconcile found a write in flight; look again shortly.
 		w.retries.Add(1)
 		time.AfterFunc(5*time.Millisecond, func() {
-			defer w.retries.Done()
+			defer w.retries.Add(-1)
 			select {
 			case w.events <- name:
 			case <-w.stop:
@@ -246,12 +246,11 @@ func (w *stressWorld) waitIdle() {
 // quiesce waits until the controller has nothing left to do, then stops it.
 func (w *stressWorld) quiesce() {
 	for {
-		w.retries.Wait()
 		w.waitIdle()
-		w.retries.Wait()
-		if w.idle() {
+		if w.retries.Load() == 0 && w.idle() {
 			break
 		}
+		time.Sleep(2 * time.Millisecond)
 	}
 	close(w.stop)
 	w.done.Wait()

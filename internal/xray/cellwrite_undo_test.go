@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -331,6 +332,7 @@ func TestUndoWrite_ForgetsTheItemOfACellDeletedBeforeItsEvent(t *testing.T) {
 	syncer.idsMu.Unlock()
 
 	syncer.undoWrite("ns", snaps...)
+	mem.settleWrites() // the tool's release of the write lock
 	require.NotNil(t, mem.GetItem("doc-1"), "the undo put the item back")
 	require.Equal(t, 1, drainRequeue(t, syncer))
 
@@ -444,9 +446,10 @@ func TestForgetCell_ARecreationAsPrivateStillTakesTheSharedItemFromEveryClient(t
 	assert.Equal(t, "upsert", got[len(got)-1], "...then gets the private one")
 }
 
-// A reconcile that finds its cell gone does not forget the item while a write
-// tool is in flight: the item may be the one that write made. It looks again.
-func TestReconcile_DoesNotForgetAnItemWhileAWriteIsInFlight(t *testing.T) {
+// A reconcile that finds its cell gone does not forget an item a write tool has
+// changed and not yet settled: it may be the one that write made. It looks again.
+// Any other item goes at once, though writes are queued behind the lock.
+func TestReconcile_DoesNotForgetAnItemWhileItsWriteIsInFlight(t *testing.T) {
 	ctx := context.Background()
 	mem := NewMemoryStore()
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
@@ -454,15 +457,101 @@ func TestReconcile_DoesNotForgetAnItemWhileAWriteIsInFlight(t *testing.T) {
 	require.NoError(t, c.Delete(ctx, cellOf(t, c, "doc-1")))
 
 	unlock := lockCellWrites(syncer)
+	mem.Expire("doc-1") // the tool's change of the item
 	res, err := syncer.Reconcile(ctx, req)
-	unlock()
 	require.NoError(t, err)
 	assert.NotZero(t, res.RequeueAfter, "asks to look again")
 	assert.NotNil(t, mem.GetItem("doc-1"), "the item of a write in flight stays")
+	unlock()
 
 	_, err = syncer.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Nil(t, mem.GetItem("doc-1"), "forgotten once no write is in flight")
+	assert.Nil(t, mem.GetItem("doc-1"), "forgotten once the write is settled")
+}
+
+func TestReconcile_ForgetsAnUnrelatedItemWhileWritesAreQueued(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	req, _ := undoRaceFixture(t, syncer, c) // doc-1
+	require.NoError(t, c.Delete(ctx, cellOf(t, c, "doc-1")))
+
+	unlock := lockCellWrites(syncer) // a write tool is in flight, on another item
+	defer unlock()
+	_, err := syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Nil(t, mem.GetItem("doc-1"), "an item no write has changed is forgotten now")
+}
+
+// A create and a delete of a cell reach the controller as one reconcile that
+// never sees the cell; the item this process persisted is still forgotten.
+func TestPersist_RecordsTheIdSoAMergedCreateAndDeleteForgetsTheItem(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	upsertItem(t, mem, "note-1", "note", "public", "Note", "a note", "", nil)
+	require.NoError(t, syncer.Persist(ctx, mem.GetItem("note-1"), "ns"))
+	mem.settleWrites() // the tool has returned
+	require.NoError(t, c.Delete(ctx, cellOf(t, c, "note-1")))
+
+	reconcile(t, syncer, cellResourceName("note-1")) // never saw the cell
+
+	assert.Nil(t, mem.GetItem("note-1"))
+}
+
+// The keeper of a consolidation group that retires three items takes its Before
+// and Seen from the first retire and its Stored from the last: a refused write is
+// taken back whole, and one that landed is brought in by the reconcile.
+func seedTriplicates(t *testing.T, mem *MemoryStore) []string {
+	t.Helper()
+	ctx := context.Background()
+	mem.SetWriteDedup(false)
+	text := "The edge cache keeps responses for sixty seconds before revalidating against the origin server"
+	var ids []string
+	for i, conf := range []string{"medium", "medium", "high"} {
+		res, errMsg := mem.Upsert(ctx, "", "stable_fact", "public", fmt.Sprintf("TTL %d", i), text, "", conf, "", nil, nil)
+		require.Empty(t, errMsg)
+		ids = append(ids, res.ID)
+	}
+	return ids
+}
+
+func TestConsolidateThree_RefusedIsTakenBackWhole(t *testing.T) {
+	mem := NewMemoryStore()
+	ids := seedTriplicates(t, mem)
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{Update: errRefusedByTest})
+	persistItems(t, c, mem, ids...)
+	before := storeState(mem)
+	srv, sid := persistServer(t, mem, syncer)
+
+	out := callTool(t, srv, sid, "consolidate_memory", map[string]any{"apply": true})
+
+	assertNotSaved(t, out, "not saved: refused:")
+	assert.Equal(t, before, storeState(mem), "all three items are as before, the keeper without its Supersedes")
+}
+
+func TestConsolidateThree_LandedIsBroughtInByTheReconcile(t *testing.T) {
+	mem := NewMemoryStore()
+	ids := seedTriplicates(t, mem)
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{UpdateThenFail: true})
+	persistItems(t, c, mem, ids...)
+	srv, sid := persistServer(t, mem, syncer)
+
+	out := callTool(t, srv, sid, "consolidate_memory", map[string]any{"apply": true})
+
+	assertNotSaved(t, out, "not saved: timeout:")
+	require.Positive(t, drainRequeue(t, syncer))
+	retired := 0
+	for _, id := range ids {
+		if cellOf(t, c, id).Spec.Status == "superseded" {
+			retired++
+		}
+	}
+	// Only the first persist landed: one retire, and the keeper's cell is untouched.
+	require.Equal(t, 1, retired)
+	for _, id := range ids {
+		assert.Equal(t, cellOf(t, c, id).Spec.Status, mem.GetItem(id).Status, id)
+	}
 }
 
 // Requests that wait to be queued do not outlive the controller.
