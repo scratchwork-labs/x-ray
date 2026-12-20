@@ -70,8 +70,12 @@ type MemoryStore struct {
 	logger   zerolog.Logger
 	hub      *hub.Hub
 
-	// pubMu orders the announcements of changes to connected clients (announce).
+	// pubMu orders the announcements of changes to connected clients (announce),
+	// and guards shown: the ids last announced to every client as a shared item,
+	// which a later announcement of the id must take back from them when the item
+	// is no longer shared.
 	pubMu sync.Mutex
+	shown map[string]struct{}
 
 	// instance is the identity of this instance, written as the Subject of a
 	// private item, whose owner is its user: tag. Empty for a single-instance
@@ -105,6 +109,7 @@ func newMemoryStore(embedder *index.Embedder, logger zerolog.Logger) *MemoryStor
 		embedder:  embedder,
 		logger:    logger,
 		hub:       hub.New(nil),
+		shown:     make(map[string]struct{}),
 	}
 	if embedder != nil {
 		s.cells = index.NewCellStore(embedder, logger)
@@ -296,33 +301,47 @@ func (s *MemoryStore) publishDelete(it memstore.Item) {
 }
 
 // announce tells connected clients what the store holds for the id of seen, as
-// it holds it now: an active item as an upsert, a retired or missing one as a
-// delete. Reading the state and sending are one step under pubMu, which a change
-// is announced under after it is made, so whichever announcement is sent last
-// says what the store says last: announcing a captured copy instead would let a
-// slower announcer overtake a newer one. seen is the copy the caller has, which
-// names the audience of a delete when the store holds nothing.
+// it holds it now: an active shared item as an upsert to every client, an active
+// private one as an upsert to its owner, a retired or missing one as a delete.
+// Reading the state and sending are one step under pubMu, which a change is
+// announced under after it is made, so whichever announcement is sent last says
+// what the store says last: announcing a captured copy instead would let a slower
+// announcer overtake a newer one.
+//
+// Clients that were shown the id as a shared item (seen is one, or an earlier
+// announcement showed it) lose it with a delete to every client when the store no
+// longer holds it as one: the item was removed or retired, or replaced by a
+// private one, which then reaches its owner alone.
 func (s *MemoryStore) announce(seen memstore.Item) {
 	cur, held := s.eng.Get(seen.ID)
+	ref := cur
 	if !held {
-		cur = seen
+		ref = seen
 	}
-	if cur.Kind == "system_configuration" {
+	if ref.Kind == "system_configuration" {
 		return
 	}
-	private := memstore.IsPrivateItem(cur)
-	owner := memstore.PrivateOwner(cur)
-	evt := hub.ChangeEvent{Op: "delete", ID: cur.ID, Kind: cur.Kind}
-	if held && cur.IsActive() {
-		evt = hub.ChangeEvent{Op: "upsert", Item: viewOf(cur)}
-	}
-	if private {
-		if owner != "" {
-			s.hub.PublishChangeTo(owner, evt)
-		}
+	active := held && cur.IsActive()
+	_, wasShown := s.shown[seen.ID]
+	wasShown = wasShown || !memstore.IsPrivateItem(seen)
+	if active && !memstore.IsPrivateItem(cur) {
+		s.shown[seen.ID] = struct{}{}
+		s.hub.PublishChange(hub.ChangeEvent{Op: "upsert", Item: viewOf(cur)})
 		return
 	}
-	s.hub.PublishChange(evt)
+	if wasShown {
+		delete(s.shown, seen.ID)
+		s.hub.PublishChange(hub.ChangeEvent{Op: "delete", ID: ref.ID, Kind: ref.Kind})
+	}
+	owner := memstore.PrivateOwner(ref)
+	if !memstore.IsPrivateItem(ref) || owner == "" {
+		return
+	}
+	if active {
+		s.hub.PublishChangeTo(owner, hub.ChangeEvent{Op: "upsert", Item: viewOf(cur)})
+	} else if !wasShown {
+		s.hub.PublishChangeTo(owner, hub.ChangeEvent{Op: "delete", ID: ref.ID, Kind: ref.Kind})
+	}
 }
 
 // PublishHit broadcasts a memory search hit event. kinds must be parallel to
@@ -525,11 +544,6 @@ type ItemSnapshot struct {
 	// seen is the cell version the store had seen when the write began, which
 	// UndoWrite puts back with the item.
 	seen memstore.SeenState
-
-	// shared says the write's own change went to every client: it left an
-	// active shared item. The undo takes it back from all of them when the item
-	// it restores does not reach them.
-	shared bool
 }
 
 // Upsert creates or updates a memory item matched by ID (if provided) or
@@ -654,11 +668,21 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 	return UpsertResult{ID: res.ID, Status: status, Item: viewOf(res), Snapshot: snap}, ""
 }
 
+// snapshotGap and forgetGap are seams for tests that put another actor into the
+// gap between a change of the store and the step that follows it: the snapshot of
+// the change, the announcement of a removal. Nil in production.
+var (
+	snapshotGap func()
+	forgetGap   func(id string)
+)
+
 // snapshot is the record that takes c back. Call it before the vector index
 // is changed for the item, so Vector is the one the item had before.
 func (s *MemoryStore) snapshot(c memstore.Change) ItemSnapshot {
-	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before, seen: s.eng.Seen(c.After.ID),
-		shared: c.After.IsActive() && !memstore.IsPrivateItem(c.After) && c.After.Kind != "system_configuration"}
+	if snapshotGap != nil {
+		snapshotGap()
+	}
+	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before, seen: c.Seen}
 	if c.Before != nil {
 		snap.Before = viewOf(*c.Before)
 		if s.cells != nil {
@@ -745,6 +769,9 @@ func (s *MemoryStore) SetLinks(id string, links []mcell.ThoughtLink) bool {
 // keeps taking top-k slots. A private item's delete reaches only its owner.
 func (s *MemoryStore) Delete(id string) bool {
 	it, held := s.eng.Remove(id)
+	if forgetGap != nil {
+		forgetGap(id)
+	}
 	if s.cells != nil {
 		_ = s.cells.Delete(context.Background(), id)
 	}
@@ -952,7 +979,7 @@ func (s *MemoryStore) ConsolidateMemory(subject string, apply bool) (Consolidati
 				s.retired(sup.After)
 				changed = append(changed, viewOf(sup.After))
 				if keeper.Before == nil {
-					keeper.Before = kept.Before
+					keeper.Before, keeper.Seen = kept.Before, kept.Seen
 				}
 				keeper.After = kept.After
 			}
@@ -1322,6 +1349,9 @@ func (s *MemoryStore) dropVector(id string) {
 // from the store and the vector index.
 func (s *MemoryStore) ForgetCell(id string) {
 	it, held := s.eng.Remove(id)
+	if forgetGap != nil {
+		forgetGap(id)
+	}
 	if s.cells != nil {
 		_ = s.cells.Delete(context.Background(), id)
 	}
@@ -1364,7 +1394,11 @@ func (s *MemoryStore) Restore(ctx context.Context, it *MemoryItem) {
 // and the change are one step under the store lock. A write that showed a shared
 // item to every client, and is taken back to an item they may not see (a private
 // or retired one), is taken back from every client with a delete; the item put
-// back then reaches the audience it belongs to.
+// back then reaches the audience it belongs to. The vector and the announcement
+// of what is put back are the undo's own, made after the check and outside the
+// store lock; a reconcile of the cell running in between may seed or announce a
+// newer version first, and the reconcile CellSyncer.undoWrite queues next, which
+// runs after this returns, seeds and announces the cell as the cluster holds it.
 func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
 	for _, snap := range snaps {
 		if snap.held == nil {
@@ -1377,13 +1411,6 @@ func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
 		item := *snap.held
 		if !s.eng.PutIfStored(item, snap.Stored, snap.seen) {
 			continue
-		}
-		if snap.shared && (!item.IsActive() || memstore.IsPrivateItem(item)) {
-			// The write was broadcast as a shared item; what is put back is not
-			// shared, so everyone else loses the item the write showed them.
-			s.pubMu.Lock()
-			s.hub.PublishChange(hub.ChangeEvent{Op: "delete", ID: item.ID, Kind: item.Kind})
-			s.pubMu.Unlock()
 		}
 		seeded := item.IsActive() && !memstore.IsPrivateItem(item) && len(snap.Vector) > 0 &&
 			s.cells != nil && s.cells.SeedFromEmbedding(entryOf(item), snap.Vector)

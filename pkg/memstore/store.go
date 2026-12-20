@@ -341,11 +341,22 @@ func matchesSubjectFilter(item Item, subject string) bool {
 type Change struct {
 	Before *Item
 	After  Item
+	// Seen is the cell version Mirror had seen of the item when the change was
+	// made, read in the same hold of the lock as the change: PutIfStored puts it
+	// back with Before.
+	Seen SeenState
 }
 
-// changeFrom is a Change whose Before is a copy of before, when there was one.
-func changeFrom(before Item, existed bool, after Item) Change {
-	c := Change{After: after}
+// seenLocked is the version Mirror has seen of id. The caller holds s.mu.
+func (s *Store) seenLocked(id string) SeenState {
+	c, ok := s.seen[id]
+	return SeenState{cell: c, ok: ok}
+}
+
+// changeFrom is a Change whose Before is a copy of before, when there was one,
+// and whose Seen is the version seen of after's id now. The caller holds s.mu.
+func (s *Store) changeFrom(before Item, existed bool, after Item) Change {
+	c := Change{After: after, Seen: s.seenLocked(after.ID)}
 	if existed {
 		b := before.Clone()
 		c.Before = &b
@@ -405,7 +416,7 @@ func (s *Store) UpsertChange(item Item) (Change, string) {
 	}
 	s.before(&item)
 	item = s.storeLocked(item) // Title/Content/ID may have just changed — refresh the search cache before storing
-	c := changeFrom(existing, hasExisting, item)
+	c := s.changeFrom(existing, hasExisting, item)
 	s.mu.Unlock()
 	s.notifyChange("upsert", &item, "", item.Kind)
 	return c, ""
@@ -540,7 +551,7 @@ func (s *Store) UpsertDedupChange(item Item) (c Change, mergedInto string, valid
 
 	s.before(&merged)
 	merged = s.storeLocked(merged)
-	c = changeFrom(match, true, merged)
+	c = s.changeFrom(match, true, merged)
 	s.mu.Unlock()
 	s.notifyChange("upsert", &merged, "", merged.Kind)
 
@@ -664,19 +675,11 @@ type seenCell struct {
 	replaced string
 }
 
-// SeenState is the version Mirror had seen of one cell, as Seen returns it, for
+// SeenState is the version Mirror had seen of one cell, as a Change carries it, for
 // PutIfStored to put back with the item a write began from.
 type SeenState struct {
 	cell seenCell
 	ok   bool
-}
-
-// Seen returns the version Mirror has seen of id, none included.
-func (s *Store) Seen(id string) SeenState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	c, ok := s.seen[id]
-	return SeenState{cell: c, ok: ok}
 }
 
 // sameContent reports whether two specs say the same, leaving out the embedding
@@ -941,7 +944,7 @@ func (s *Store) ExpireChange(id string) (Change, bool) {
 		return Change{}, false
 	}
 	after := s.expireLocked(item)
-	c := changeFrom(item, true, after)
+	c := s.changeFrom(item, true, after)
 	s.mu.Unlock()
 	// Expiry is a soft delete, but the change feed only has upsert and delete, so
 	// it is published as a delete.
@@ -1065,10 +1068,10 @@ func (s *Store) refute(id, reason string, evidence []string, now time.Time, casc
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].ID < hits[j].ID })
 	changes := make([]Change, 0, 1+len(hits))
-	changes = append(changes, Change{Before: &before, After: s.expireLocked(item)})
+	changes = append(changes, Change{Before: &before, After: s.expireLocked(item), Seen: s.seenLocked(id)})
 	for _, c := range hits {
 		after := s.expireLocked(c)
-		changes = append(changes, changeFrom(c, true, after))
+		changes = append(changes, s.changeFrom(c, true, after))
 	}
 	s.mu.Unlock()
 	for _, c := range changes {
@@ -1710,8 +1713,8 @@ func (s *Store) MarkSupersededChange(id, byID string) (retired, kept Change, ok 
 
 	s.dirty()
 	s.signal()
-	retired = Change{Before: &oldBefore, After: old.Clone()}
-	kept = Change{Before: &keeperBefore, After: keeper.Clone()}
+	retired = Change{Before: &oldBefore, After: old.Clone(), Seen: s.seenLocked(id)}
+	kept = Change{Before: &keeperBefore, After: keeper.Clone(), Seen: s.seenLocked(byID)}
 	s.mu.Unlock()
 
 	// Same two notifications as Supersede: the retired cell leaves the live view
@@ -1968,7 +1971,7 @@ func (s *Store) Put(item Item) {
 // PutIfStored is Put, but only while the item held under item's id was last
 // updated at stored, read and replaced under one hold of the lock: a host takes
 // a write back with it (item is a Change's Before) without overwriting a newer
-// one. seen is what Seen returned when the write began: it goes back with the
+// one. seen is the Change's Seen, read when the write was made: it goes back with the
 // item, so a cell event that arrived while the write was pending is not taken
 // for a version already mirrored. Like Put it publishes nothing. It reports
 // whether it stored item.

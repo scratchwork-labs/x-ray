@@ -63,8 +63,8 @@ func (s *CellSyncer) undoWrite(ns string, snaps ...ItemSnapshot) {
 }
 
 // requeueCell asks the controller to reconcile the cell ns/name again. The
-// buffer is large; when it is full the request waits on its own goroutine rather
-// than blocking a write tool.
+// buffer is large; when it is full the request waits on its own goroutine, until
+// the controller stops, rather than blocking a write tool.
 func (s *CellSyncer) requeueCell(ns, name string) {
 	cell := &mcell.MemoryCell{}
 	cell.Namespace, cell.Name = ns, name
@@ -72,7 +72,12 @@ func (s *CellSyncer) requeueCell(ns, name string) {
 	select {
 	case s.requeue <- evt:
 	default:
-		go func() { s.requeue <- evt }()
+		go func() {
+			select {
+			case s.requeue <- evt:
+			case <-s.stopped:
+			}
+		}()
 	}
 }
 

@@ -2,9 +2,12 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/hub"
 	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/index"
 )
 
@@ -366,4 +370,111 @@ func TestUndoWrite_ReconcileSeedsTheVectorFromTheCellsEmbedding(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, stored, got, "the vector is the cell's own")
 	assert.Equal(t, requests, calls.Load(), "no embedder request")
+}
+
+// The echo of a landed retire reaches the store between the change and its
+// snapshot, and is taken for our write coming back, which sets the seen version.
+// The snapshot must keep the version seen when the change was made: after the
+// undo, that retire is a version the store has not taken.
+func TestSnapshot_SeenIsTheVersionOfTheChangeNotOfTheSnapshot(t *testing.T) {
+	mem := NewMemoryStore()
+	manifest := publicCell("doc-1", "policy text")
+	manifest.Spec.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+	manifest.ResourceVersion = "1"
+	require.True(t, mem.MirrorCell(manifest))
+	retired := manifest.DeepCopy()
+	retired.Spec.Status = "stale"
+	retired.Spec.UpdatedAt = metav1.NewTime(time.Now().Add(-2 * time.Hour)) // older than the manifest
+	retired.ResourceVersion = "2"
+	snapshotGap = func() { mem.MirrorCell(retired) }
+	defer func() { snapshotGap = nil }()
+
+	_, snaps := mem.Expire("doc-1")
+	snapshotGap = nil
+	require.Equal(t, "stale", mem.GetItem("doc-1").Status)
+	mem.UndoWrite(snaps...)
+	require.Equal(t, "active", mem.GetItem("doc-1").Status)
+
+	assert.True(t, mem.MirrorCell(retired), "the cluster's retire is a new version after the undo")
+	assert.Equal(t, "stale", mem.GetItem("doc-1").Status)
+}
+
+// A shared item is forgotten and a tool recreates the id as a private one before
+// the removal is announced: shared clients lose the shared item, and the private
+// one reaches its owner alone.
+func TestForgetCell_ARecreationAsPrivateStillTakesTheSharedItemFromEveryClient(t *testing.T) {
+	mem := NewMemoryStore()
+	others, stopOthers := mem.hub.Subscribe("other-hash")
+	owner, stopOwner := mem.hub.Subscribe("owner")
+	defer stopOthers()
+	defer stopOwner()
+	require.True(t, mem.MirrorCell(publicCell("doc-1", "policy text")))
+	ops := func(ch <-chan hub.Frame) []string {
+		var out []string
+		for {
+			select {
+			case f := <-ch:
+				var evt struct{ Op string }
+				require.NoError(t, json.Unmarshal(f.Data, &evt))
+				out = append(out, evt.Op)
+			case <-time.After(100 * time.Millisecond):
+				return out
+			}
+		}
+	}
+	require.Equal(t, []string{"upsert"}, ops(others))
+	require.Equal(t, []string{"upsert"}, ops(owner))
+	forgetGap = func(id string) {
+		_, errMsg := mem.Upsert(context.Background(), id, "note", "private", "Doc", "mine", "owner", "", "", nil, nil)
+		require.Empty(t, errMsg)
+	}
+	defer func() { forgetGap = nil }()
+
+	mem.ForgetCell("doc-1")
+
+	// Announcing the same state twice is harmless, so the sequences are judged by
+	// what they end in, not by their length.
+	got := ops(others)
+	require.NotEmpty(t, got, "other clients are told")
+	assert.Equal(t, "delete", got[0], "other clients lose the shared item...")
+	assert.NotContains(t, got, "upsert", "...and never see the private one")
+	got = ops(owner)
+	require.NotEmpty(t, got)
+	assert.Equal(t, "delete", got[0], "the owner loses the shared item...")
+	assert.Equal(t, "upsert", got[len(got)-1], "...then gets the private one")
+}
+
+// A reconcile that finds its cell gone does not forget the item while a write
+// tool is in flight: the item may be the one that write made. It looks again.
+func TestReconcile_DoesNotForgetAnItemWhileAWriteIsInFlight(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	req, _ := undoRaceFixture(t, syncer, c)
+	require.NoError(t, c.Delete(ctx, cellOf(t, c, "doc-1")))
+
+	unlock := lockCellWrites(syncer)
+	res, err := syncer.Reconcile(ctx, req)
+	unlock()
+	require.NoError(t, err)
+	assert.NotZero(t, res.RequeueAfter, "asks to look again")
+	assert.NotNil(t, mem.GetItem("doc-1"), "the item of a write in flight stays")
+
+	_, err = syncer.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Nil(t, mem.GetItem("doc-1"), "forgotten once no write is in flight")
+}
+
+// Requests that wait to be queued do not outlive the controller.
+func TestRequeueCell_WaitingRequestsEndWhenTheControllerStops(t *testing.T) {
+	syncer := NewCellSyncer(nil, NewMemoryStore(), zerolog.Nop())
+	before := runtime.NumGoroutine()
+	for range cap(syncer.requeue) + 50 { // 50 do not fit
+		syncer.requeueCell("ns", "doc")
+	}
+	require.GreaterOrEqual(t, runtime.NumGoroutine(), before+50)
+
+	close(syncer.stopped)
+
+	assert.Eventually(t, func() bool { return runtime.NumGoroutine() < before+10 }, 2*time.Second, 10*time.Millisecond)
 }

@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
@@ -80,6 +81,9 @@ type CellSyncer struct {
 	// requeue carries the cells a write tool asks to have reconciled again after
 	// it undid a write (see undoWrite); SetupWithManager feeds it to the controller.
 	requeue chan event.GenericEvent
+	// stopped is closed when the controller stops, which ends the requests that
+	// wait to be queued.
+	stopped chan struct{}
 
 	// writeMu serializes the write tools: each holds it from the store change
 	// through the cell persist and any undo (see lockCellWrites).
@@ -94,6 +98,7 @@ func NewCellSyncer(c client.Client, memory *MemoryStore, logger zerolog.Logger) 
 		ids:    make(map[string]string),
 
 		requeue: make(chan event.GenericEvent, 1024),
+		stopped: make(chan struct{}),
 	}
 }
 
@@ -186,12 +191,23 @@ func (s *CellSyncer) SeedAll(ctx context.Context, namespace string) error {
 	return nil
 }
 
+// pendingWriteRetry is how long a reconcile that found its cell gone waits for a
+// write tool in flight before it looks again.
+const pendingWriteRetry = time.Second
+
 // Reconcile handles create/update/delete of MemoryCell CRs.
 func (s *CellSyncer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cell := &mcell.MemoryCell{}
 	if err := s.Get(ctx, req.NamespacedName, cell); err != nil {
 		if apierrors.IsNotFound(err) {
 			// Deleted, here or on another replica: drop the cell from the indexes.
+			// Not while a write tool is between its change of the store and the
+			// settling of its persist: the item may be one that write made, whose
+			// cell is on its way, and the write settles it. Look again shortly.
+			if !s.writeMu.TryLock() {
+				return ctrl.Result{RequeueAfter: pendingWriteRetry}, nil
+			}
+			defer s.writeMu.Unlock()
 			s.idsMu.Lock()
 			id, known := s.ids[req.Name]
 			delete(s.ids, req.Name)
@@ -749,6 +765,13 @@ func cellResourceName(id string) string {
 
 // SetupWithManager registers the CellSyncer as a controller.
 func (s *CellSyncer) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		<-ctx.Done()
+		close(s.stopped)
+		return nil
+	})); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&mcell.MemoryCell{}).
 		WatchesRawSource(source.Channel(s.requeue, &handler.EnqueueRequestForObject{})).
