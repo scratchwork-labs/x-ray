@@ -559,7 +559,7 @@ func (s *CellSyncer) Persist(ctx context.Context, it *MemoryItem, namespace stri
 		if err := s.Status().Update(ctx, cell); err != nil && !apierrors.IsConflict(err) {
 			s.logger.Warn().Err(err).Str("cell", cell.Name).Msg("status update failed")
 		}
-		s.memory.noteWritten(cell)
+		s.memory.noteWritten(cell, "")
 		return nil
 	}
 
@@ -609,6 +609,7 @@ func (s *CellSyncer) Persist(ctx context.Context, it *MemoryItem, namespace stri
 		delete(existing.Annotations, index.FingerprintAnnotation)
 	}
 	existing.Spec = desired
+	replaced := existing.ResourceVersion // Update returns the new one
 	if err := s.Update(ctx, existing); err != nil {
 		return err
 	}
@@ -617,7 +618,7 @@ func (s *CellSyncer) Persist(ctx context.Context, it *MemoryItem, namespace stri
 	if err := s.Status().Update(ctx, existing); err != nil && !apierrors.IsConflict(err) {
 		s.logger.Warn().Err(err).Str("cell", existing.Name).Msg("status update failed")
 	}
-	s.memory.noteWritten(existing)
+	s.memory.noteWritten(existing, replaced)
 	return nil
 }
 

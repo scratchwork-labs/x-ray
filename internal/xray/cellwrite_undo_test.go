@@ -254,3 +254,62 @@ func TestVoiceSave_TimeoutAfterCreateLandedFollowsTheCell(t *testing.T) {
 	assert.Contains(t, result, `"error":"not saved: timeout:`)
 	voiceLandedCell(t, mem, c)
 }
+
+// A write persists, and the informer cache still serves the version it replaced
+// when a reconcile reads it: that version is not a newer cell than the write, and
+// must not replace the item the write stored.
+func TestPersist_LaggingCacheReconcileDoesNotReplaceTheWrittenItem(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	upsertItem(t, mem, "doc-1", "note", "public", "Doc", "content a", "", nil)
+	require.NoError(t, syncer.Persist(ctx, mem.GetItem("doc-1"), "ns"))
+	before := cellOf(t, c, "doc-1") // what a lagging cache keeps serving
+
+	upsertItem(t, mem, "doc-1", "note", "public", "Doc", "content b", "", nil)
+	require.NoError(t, syncer.Persist(ctx, mem.GetItem("doc-1"), "ns"))
+	require.NotEqual(t, before.ResourceVersion, cellOf(t, c, "doc-1").ResourceVersion)
+
+	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			before.DeepCopyInto(obj.(*mcell.MemoryCell))
+			return nil
+		},
+	})
+	reconcile(t, syncer, cellResourceName("doc-1"))
+
+	assert.Equal(t, "content b", mem.GetItem("doc-1").Content, "the stale version of the cell is not a newer one")
+}
+
+// The landed update's event arrives inside the persist window and is taken for
+// our write coming back; the write is then refused. The undo puts back the item
+// and the version seen before the write, so the mirror of the landed cell that
+// follows is taken.
+func TestUndoWrite_EventInsidePersistWindowThenRefusedFollowsTheCluster(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	upsertItem(t, mem, "doc-1", "note", "public", "Doc", "content a", "", nil)
+	held, _ := mem.eng.Get("doc-1")
+	deadline := metav1.NewTime(held.StaleAfter.Truncate(time.Second)) // as a cell reads back
+	held.StaleAfter = &deadline
+	mem.eng.Put(held)
+	require.NoError(t, syncer.Persist(ctx, mem.GetItem("doc-1"), "ns"))
+
+	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			landed := obj.(*mcell.MemoryCell).DeepCopy()
+			landed.Spec.UpdatedAt = metav1.NewTime(time.Now().Add(-time.Hour))
+			require.NoError(t, cl.Update(ctx, landed)) // the write lands
+			reconcile(t, syncer, landed.Name)          // its event arrives inside the window
+			return context.DeadlineExceeded            // and the caller is told it timed out
+		},
+	})
+	srv, sid := persistServer(t, mem, syncer)
+
+	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "doc-1"})
+
+	assertNotSaved(t, out, "not saved: timeout:")
+	require.Equal(t, "stale", cellOf(t, c, "doc-1").Spec.Status)
+	assert.Equal(t, "stale", mem.GetItem("doc-1").Status, "memory follows the cluster")
+}

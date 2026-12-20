@@ -503,6 +503,10 @@ type ItemSnapshot struct {
 	// held is the store's own copy of Before, internal flags included: what
 	// UndoWrite puts back.
 	held *memstore.Item
+
+	// seen is the cell version the store had seen when the write began, which
+	// UndoWrite puts back with the item.
+	seen memstore.SeenState
 }
 
 // Upsert creates or updates a memory item matched by ID (if provided) or
@@ -630,7 +634,7 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 // snapshot is the record that takes c back. Call it before the vector index
 // is changed for the item, so Vector is the one the item had before.
 func (s *MemoryStore) snapshot(c memstore.Change) ItemSnapshot {
-	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before}
+	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before, seen: s.eng.Seen(c.After.ID)}
 	if c.Before != nil {
 		snap.Before = viewOf(*c.Before)
 		if s.cells != nil {
@@ -1278,8 +1282,11 @@ func (s *MemoryStore) MirrorCell(cell *mcell.MemoryCell) bool {
 
 // noteWritten records the cell a successful Persist wrote as the version the
 // store has seen for it, so a later restore or landed write of the cell is told
-// from a local change without waiting for the event of this write.
-func (s *MemoryStore) noteWritten(cell *mcell.MemoryCell) { s.eng.NoteWritten(itemOfCell(cell)) }
+// from a local change without waiting for the event of this write. replaced is
+// the resourceVersion the write replaced, which a lagging cache may still serve.
+func (s *MemoryStore) noteWritten(cell *mcell.MemoryCell, replaced string) {
+	s.eng.NoteWritten(itemOfCell(cell), replaced)
+}
 
 // seedMirrored sets the vector of a cell MirrorCell just took: an active public
 // cell whose stored embedding is current for its text goes into the vector index
@@ -1358,7 +1365,7 @@ func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
 			continue
 		}
 		item := *snap.held
-		if !s.eng.PutIfStored(item, snap.Stored) {
+		if !s.eng.PutIfStored(item, snap.Stored, snap.seen) {
 			continue
 		}
 		seeded := item.IsActive() && !memstore.IsPrivateItem(item) && len(snap.Vector) > 0 &&

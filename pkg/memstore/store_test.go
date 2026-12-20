@@ -435,7 +435,7 @@ func TestStore_SameSecondReadBackSetsSeenSoALandedUpdateIsTaken(t *testing.T) {
 			cell.UpdatedAt = metav1.NewTime(local.UpdatedAt.Truncate(time.Second))
 			cell.ResourceVersion = "1"
 			if via == "NoteWritten" {
-				s.NoteWritten(cell)
+				s.NoteWritten(cell, "")
 			} else {
 				assert.False(t, s.Mirror(cell), "our own write coming back changes nothing")
 			}

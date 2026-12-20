@@ -658,6 +658,25 @@ func (s *Store) Mirror(item Item) bool {
 type seenCell struct {
 	rv   string
 	spec memoryv1.MemoryCellSpec
+	// replaced is the version a write of this process replaced, set by
+	// NoteWritten: the informer cache may still hand it out after the write
+	// returned, and it is not a newer cell than the write.
+	replaced string
+}
+
+// SeenState is the version Mirror had seen of one cell, as Seen returns it, for
+// PutIfStored to put back with the item a write began from.
+type SeenState struct {
+	cell seenCell
+	ok   bool
+}
+
+// Seen returns the version Mirror has seen of id, none included.
+func (s *Store) Seen(id string) SeenState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.seen[id]
+	return SeenState{cell: c, ok: ok}
 }
 
 // sameContent reports whether two specs say the same, leaving out the embedding
@@ -690,7 +709,7 @@ func (s *Store) takesOlderStamp(existing, item Item) bool {
 		return false
 	}
 	seen, ok := s.seen[item.ID]
-	if ok && item.ResourceVersion == seen.rv {
+	if ok && (item.ResourceVersion == seen.rv || item.ResourceVersion == seen.replaced) {
 		return false
 	}
 	if !ok || !sameContent(existing.MemoryCellSpec, seen.spec) {
@@ -704,15 +723,20 @@ func (s *Store) takesOlderStamp(existing, item Item) bool {
 
 // NoteWritten records item, the cell a write of this process stored with the
 // resourceVersion the cluster gave it, as the version seen for its id, when the
-// store holds that content. Without it, a cell read back within the second of
-// its stamp (stamps keep whole seconds) looks older than the item, is skipped,
+// store holds that content. replaced is the resourceVersion the write replaced
+// ("" for a create): a cache that lags behind the write may still hand it out,
+// and Mirror refuses it. Without the record, a cell read back within the second
+// of its stamp (stamps keep whole seconds) looks older than the item, is skipped,
 // and leaves no seen version: a later write that landed after a timeout, or a
 // restore, is then skipped too.
-func (s *Store) NoteWritten(item Item) {
+func (s *Store) NoteWritten(item Item, replaced string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if item.ResourceVersion == "" {
+		return
+	}
 	if existing, ok := s.cells[item.ID]; ok && sameContent(existing.MemoryCellSpec, item.MemoryCellSpec) {
-		s.noteSeen(item)
+		s.seen[item.ID] = seenCell{rv: item.ResourceVersion, spec: item.Clone().MemoryCellSpec, replaced: replaced}
 	}
 }
 
@@ -1924,8 +1948,11 @@ func (s *Store) Put(item Item) {
 // PutIfStored is Put, but only while the item held under item's id was last
 // updated at stored, read and replaced under one hold of the lock: a host takes
 // a write back with it (item is a Change's Before) without overwriting a newer
-// one. Like Put it publishes nothing. It reports whether it stored item.
-func (s *Store) PutIfStored(item Item, stored time.Time) bool {
+// one. seen is what Seen returned when the write began: it goes back with the
+// item, so a cell event that arrived while the write was pending is not taken
+// for a version already mirrored. Like Put it publishes nothing. It reports
+// whether it stored item.
+func (s *Store) PutIfStored(item Item, stored time.Time, seen SeenState) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.cells[item.ID]
@@ -1933,6 +1960,11 @@ func (s *Store) PutIfStored(item Item, stored time.Time) bool {
 		return false
 	}
 	s.storeLocked(item)
+	if seen.ok {
+		s.seen[item.ID] = seen.cell
+	} else {
+		delete(s.seen, item.ID)
+	}
 	return true
 }
 

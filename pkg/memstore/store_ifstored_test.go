@@ -15,14 +15,14 @@ func TestStore_PutAndDeleteIfStoredApplyOnlyWhileTheStampHolds(t *testing.T) {
 	require.False(t, first.UpdatedAt.Equal(&second.UpdatedAt))
 	first.CellOriginated = true
 
-	assert.False(t, s.PutIfStored(first, first.UpdatedAt.Time), "the held item is no longer the one stamped")
+	assert.False(t, s.PutIfStored(first, first.UpdatedAt.Time, SeenState{}), "the held item is no longer the one stamped")
 	got, _ := s.Get("a")
 	assert.Equal(t, "bravo rollback plan", got.Content)
-	assert.False(t, s.PutIfStored(mk("b", "note", "B", "charlie"), time.Now()), "an item not held is not put back")
+	assert.False(t, s.PutIfStored(mk("b", "note", "B", "charlie"), time.Now(), SeenState{}), "an item not held is not put back")
 	_, ok := s.Get("b")
 	assert.False(t, ok)
 
-	assert.True(t, s.PutIfStored(first, second.UpdatedAt.Time))
+	assert.True(t, s.PutIfStored(first, second.UpdatedAt.Time, SeenState{}))
 	got, _ = s.Get("a")
 	assert.Equal(t, "alpha deploy window", got.Content)
 	assert.True(t, first.UpdatedAt.Equal(&got.UpdatedAt), "put back as given, stamp included")
