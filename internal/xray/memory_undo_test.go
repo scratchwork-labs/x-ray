@@ -2,13 +2,16 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/hub"
 )
 
 // embedsDuring reports whether fn made the embedder work: a request to the
@@ -203,4 +206,41 @@ func TestUndoWrite_ExpireSupersedeAndConsolidate(t *testing.T) {
 		assert.Equal(t, "active", s.GetItem(a.ID).Status)
 		assert.Empty(t, s.GetItem(b.ID).Supersedes)
 	})
+}
+
+// A private note rewritten as a shared one is broadcast to every client before
+// the cluster has it. When the cluster refuses the write, the undo takes the
+// note back from every client and returns the private one to its owner only.
+func TestUndoWrite_TakesASharedBroadcastBackFromEveryClient(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore()
+	_, errMsg := s.Upsert(ctx, "n", "note", "private", "Note", "private plan", "user-hash", "", "", nil, nil)
+	require.Empty(t, errMsg)
+	others, stopOthers := s.hub.Subscribe("other-hash")
+	owner, stopOwner := s.hub.Subscribe("user-hash")
+	defer stopOthers()
+	defer stopOwner()
+
+	res, errMsg := s.Upsert(ctx, "n", "note", "public", "Note", "now shared", "user-hash", "", "", nil, nil)
+	require.Empty(t, errMsg)
+	ops := func(ch <-chan hub.Frame) []string {
+		var out []string
+		for {
+			select {
+			case f := <-ch:
+				var evt struct{ Op string }
+				require.NoError(t, json.Unmarshal(f.Data, &evt))
+				out = append(out, evt.Op)
+			case <-time.After(100 * time.Millisecond):
+				return out
+			}
+		}
+	}
+	require.Equal(t, []string{"upsert"}, ops(others), "the write reached everyone")
+	require.Equal(t, []string{"upsert"}, ops(owner))
+
+	s.UndoWrite(res.Snapshot)
+
+	assert.Equal(t, []string{"delete"}, ops(others), "other clients lose the shared note")
+	assert.Equal(t, []string{"delete", "upsert"}, ops(owner), "the owner gets the private note back")
 }

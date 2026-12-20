@@ -507,6 +507,11 @@ type ItemSnapshot struct {
 	// seen is the cell version the store had seen when the write began, which
 	// UndoWrite puts back with the item.
 	seen memstore.SeenState
+
+	// shared says the write's own change went to every client: it left an
+	// active shared item. The undo takes it back from all of them when the item
+	// it restores does not reach them.
+	shared bool
 }
 
 // Upsert creates or updates a memory item matched by ID (if provided) or
@@ -634,7 +639,8 @@ func (s *MemoryStore) write(ctx context.Context, id, kind, scope, title, content
 // snapshot is the record that takes c back. Call it before the vector index
 // is changed for the item, so Vector is the one the item had before.
 func (s *MemoryStore) snapshot(c memstore.Change) ItemSnapshot {
-	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before, seen: s.eng.Seen(c.After.ID)}
+	snap := ItemSnapshot{ID: c.After.ID, Stored: c.After.UpdatedAt.Time, held: c.Before, seen: s.eng.Seen(c.After.ID),
+		shared: c.After.IsActive() && !memstore.IsPrivateItem(c.After) && c.After.Kind != "system_configuration"}
 	if c.Before != nil {
 		snap.Before = viewOf(*c.Before)
 		if s.cells != nil {
@@ -1354,7 +1360,10 @@ func (s *MemoryStore) Restore(ctx context.Context, it *MemoryItem) {
 // item that is retired or private, had no vector, or whose vector the index
 // cannot take is left out of the vector index. An item rewritten since the write
 // (its UpdatedAt is no longer the one the write stored) is left alone: the check
-// and the change are one step under the store lock.
+// and the change are one step under the store lock. A write that showed a shared
+// item to every client, and is taken back to an item they may not see (a private
+// or retired one), is taken back from every client with a delete; the item put
+// back then reaches the audience it belongs to.
 func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
 	for _, snap := range snaps {
 		if snap.held == nil {
@@ -1367,6 +1376,11 @@ func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
 		item := *snap.held
 		if !s.eng.PutIfStored(item, snap.Stored, snap.seen) {
 			continue
+		}
+		if snap.shared && (!item.IsActive() || memstore.IsPrivateItem(item)) {
+			// The write was broadcast as a shared item; what is put back is not
+			// shared, so everyone else loses the item the write showed them.
+			s.hub.PublishChange(hub.ChangeEvent{Op: "delete", ID: item.ID, Kind: item.Kind})
 		}
 		seeded := item.IsActive() && !memstore.IsPrivateItem(item) && len(snap.Vector) > 0 &&
 			s.cells != nil && s.cells.SeedFromEmbedding(entryOf(item), snap.Vector)
