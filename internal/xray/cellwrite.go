@@ -12,6 +12,9 @@ import (
 
 	"github.com/rs/zerolog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+
+	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 )
 
 // cellWriteTimeout bounds one Persist or Remove. The write runs under its own
@@ -36,6 +39,33 @@ func persistCell(ctx context.Context, s *CellSyncer, it *MemoryItem, ns string) 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cellWriteTimeout)
 	defer cancel()
 	return s.Persist(ctx, it, ns)
+}
+
+// undoWrite takes snaps back in memory after their persist failed, then
+// mirrors the cell each one stands for as the cache holds it. The undo puts
+// back what the store held before the write; the cell is what the cluster says
+// now. They differ when a restore of the cell (a GitOps controller) arrived in
+// the persist window and Mirror skipped it as older than the pending write, or
+// when a timed-out write landed after all. Mirroring with the cell's
+// resourceVersion leaves memory saying what the cluster says.
+func (s *CellSyncer) undoWrite(ctx context.Context, ns string, snaps ...ItemSnapshot) {
+	s.memory.UndoWrite(snaps...)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cellWriteTimeout)
+	defer cancel()
+	for _, snap := range snaps {
+		cell := &mcell.MemoryCell{}
+		err := s.Get(ctx, k8stypes.NamespacedName{Namespace: ns, Name: cellResourceName(snap.ID)}, cell)
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				s.logger.Warn().Err(err).Str("id", snap.ID).Msg("undo: read cell failed; the cell watch reconciles it")
+			}
+			continue
+		}
+		if cell.Spec.Kind == "system_configuration" {
+			continue
+		}
+		s.memory.MirrorCell(cell)
+	}
 }
 
 // removeCell deletes the cell of id from the cluster under cellWriteTimeout.
@@ -86,15 +116,15 @@ type persistOutcome struct {
 }
 
 // persistInOrder persists items one by one. At the first error it logs it, takes
-// snaps[i:] back in m, the failed item's and those of the items it never tried,
+// snaps[i:] back in memory, the failed item's and those of the items it never tried,
 // and stops. snaps[i] must be the snapshot of items[i], as the store's write
 // methods return them.
-func persistInOrder(ctx context.Context, logger zerolog.Logger, m *MemoryStore, s *CellSyncer, ns string, items []*MemoryItem, snaps []ItemSnapshot) persistOutcome {
+func persistInOrder(ctx context.Context, logger zerolog.Logger, s *CellSyncer, ns string, items []*MemoryItem, snaps []ItemSnapshot) persistOutcome {
 	var out persistOutcome
 	for i, it := range items {
 		if err := persistCell(ctx, s, it, ns); err != nil {
 			logger.Error().Err(err).Str("id", it.ID).Msg("persist cell CR failed")
-			m.UndoWrite(snaps[i:]...)
+			s.undoWrite(ctx, ns, snaps[i:]...)
 			out.Err = err
 			for _, rest := range items[i:] {
 				out.Failed = append(out.Failed, rest.ID)

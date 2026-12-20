@@ -188,7 +188,7 @@ func TestPersistInOrder_StopsAtFirstFailure(t *testing.T) {
 	})
 	s := NewCellSyncer(failing, mem, zerolog.Nop())
 
-	out := persistInOrder(ctx, zerolog.Nop(), mem, s, "ns", items, snaps)
+	out := persistInOrder(ctx, zerolog.Nop(), s, "ns", items, snaps)
 
 	assert.Equal(t, []string{"note-1"}, out.Persisted)
 	assert.Equal(t, []string{"note-2", "note-3"}, out.Failed)
