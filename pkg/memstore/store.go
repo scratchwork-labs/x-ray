@@ -686,17 +686,34 @@ func (s *Store) noteSeen(item Item) {
 // our write coming back, which ends the pending change but changes nothing.
 // Called with the lock held.
 func (s *Store) takesOlderStamp(existing, item Item) bool {
-	seen, ok := s.seen[item.ID]
-	if !ok || item.ResourceVersion == "" || item.ResourceVersion == seen.rv {
+	if item.ResourceVersion == "" {
 		return false
 	}
-	if !sameContent(existing.MemoryCellSpec, seen.spec) {
+	seen, ok := s.seen[item.ID]
+	if ok && item.ResourceVersion == seen.rv {
+		return false
+	}
+	if !ok || !sameContent(existing.MemoryCellSpec, seen.spec) {
 		if sameContent(item.MemoryCellSpec, existing.MemoryCellSpec) {
 			s.noteSeen(item)
 		}
 		return false
 	}
 	return true
+}
+
+// NoteWritten records item, the cell a write of this process stored with the
+// resourceVersion the cluster gave it, as the version seen for its id, when the
+// store holds that content. Without it, a cell read back within the second of
+// its stamp (stamps keep whole seconds) looks older than the item, is skipped,
+// and leaves no seen version: a later write that landed after a timeout, or a
+// restore, is then skipped too.
+func (s *Store) NoteWritten(item Item) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.cells[item.ID]; ok && sameContent(existing.MemoryCellSpec, item.MemoryCellSpec) {
+		s.noteSeen(item)
+	}
 }
 
 // ThoughtLinkRejection reports why AddLink would reject link, or "". It

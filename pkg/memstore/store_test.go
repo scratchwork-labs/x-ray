@@ -419,6 +419,41 @@ func TestStore_MirrorKeepsLocalChangeNotYetWrittenBack(t *testing.T) {
 	assert.False(t, got.IsActive())
 }
 
+// An item this process created is read back from the cluster stamped with whole
+// seconds, so the cell looks older than the item. The read-back is still our own
+// write coming back: it must set the seen version, or an update of the same id
+// that lands after a timeout in the same second is skipped as a pending local change.
+func TestStore_SameSecondReadBackSetsSeenSoALandedUpdateIsTaken(t *testing.T) {
+	for _, via := range []string{"read-back event", "NoteWritten"} {
+		t.Run(via, func(t *testing.T) {
+			local := mk("doc", "stable_fact", "policy", "text")
+			local.UpdatedAt = metav1.NewTime(time.Now())
+			s := NewStore()
+			s.Put(local) // created here, not from a cell
+
+			cell := local
+			cell.UpdatedAt = metav1.NewTime(local.UpdatedAt.Truncate(time.Second))
+			cell.ResourceVersion = "1"
+			if via == "NoteWritten" {
+				s.NoteWritten(cell)
+			} else {
+				assert.False(t, s.Mirror(cell), "our own write coming back changes nothing")
+			}
+			require.Equal(t, "1", s.seen["doc"].rv)
+
+			require.True(t, s.Expire("doc")) // the update, in this process
+			landed := cell
+			landed.Status = "stale"
+			landed.UpdatedAt = metav1.NewTime(time.Now().Truncate(time.Second))
+			landed.ResourceVersion = "2"
+			s.Put(local) // the undo of the timed-out write
+			assert.True(t, s.Mirror(landed), "the landed update is the cluster's newest version")
+			got, _ := s.Get("doc")
+			assert.False(t, got.IsActive())
+		})
+	}
+}
+
 // A removed cell must not leave its seen entry behind, whichever way it goes.
 func TestStore_SeenIsClearedWhenACellLeavesTheStore(t *testing.T) {
 	mirrored := func() *Store {

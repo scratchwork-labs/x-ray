@@ -1276,6 +1276,11 @@ func (s *MemoryStore) MirrorCell(cell *mcell.MemoryCell) bool {
 	return changed
 }
 
+// noteWritten records the cell a successful Persist wrote as the version the
+// store has seen for it, so a later restore or landed write of the cell is told
+// from a local change without waiting for the event of this write.
+func (s *MemoryStore) noteWritten(cell *mcell.MemoryCell) { s.eng.NoteWritten(itemOfCell(cell)) }
+
 // seedMirrored sets the vector of a cell MirrorCell just took: an active public
 // cell whose stored embedding is current for its text goes into the vector index
 // as it is, with no embedder call; any other leaves the index.

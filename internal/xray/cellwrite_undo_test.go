@@ -181,26 +181,11 @@ func landedCell(t *testing.T, mem *MemoryStore, c client.Client, id string) {
 	assert.Equal(t, cell.Spec.Status, it.Status)
 }
 
-// reloadFromCells gives syncer a fresh store and has the watch deliver the cells
-// of ids into it, as a restart does: each is held as the cluster's cell, with its
-// resourceVersion seen. (A cell read back into the store that wrote it is older
-// than the item by the stamp's lost sub-second, and is skipped.)
-func reloadFromCells(t *testing.T, syncer *CellSyncer, ids ...string) *MemoryStore {
-	t.Helper()
-	syncer.memory = NewMemoryStore()
-	for _, id := range ids {
-		reconcile(t, syncer, cellResourceName(id))
-		require.NotNil(t, syncer.memory.GetItem(id), id)
-	}
-	return syncer.memory
-}
-
 func TestMCPExpire_TimeoutAfterUpdateLandedFollowsTheCell(t *testing.T) {
 	mem := NewMemoryStore()
 	upsertItem(t, mem, "old", "note", "public", "Old", "an out of date note", "", nil)
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{UpdateThenFail: true})
 	persistItems(t, c, mem, "old")
-	mem = reloadFromCells(t, syncer, "old")
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "old"})
@@ -215,7 +200,6 @@ func TestMCPConsolidate_TimeoutAfterUpdateLandedFollowsTheCells(t *testing.T) {
 	a, b := seedDuplicates(t, mem)
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{UpdateThenFail: true})
 	persistItems(t, c, mem, a, b)
-	mem = reloadFromCells(t, syncer, a, b)
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "consolidate_memory", map[string]any{"apply": true})
