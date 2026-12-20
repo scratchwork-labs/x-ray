@@ -30,6 +30,14 @@ import (
 // per-model via NewEmbedder's maxInputChars.
 const defaultMaxInputChars = 8000
 
+// defaultRequestTimeout is the client timeout of one embeddings or tokenize
+// request. The client's timer starts at the request and covers the wait in the
+// endpoint's queue, not only the model's own time: with embedBatchConcurrency
+// requests in flight against a llama.cpp server of fewer --parallel slots, a
+// request waits for the batches ahead of it, so a long text near the window on
+// a slow CPU passes it. SetRequestTimeout raises it for an offline build.
+const defaultRequestTimeout = 30 * time.Second
+
 // Embedder generates vector embeddings through an OpenAI-compatible gateway,
 // memoizing exact-text lookups so repeated queries cost nothing.
 type Embedder struct {
@@ -59,7 +67,7 @@ func NewEmbedder(_ context.Context, endpoint, model string, outputDims, maxInput
 	if maxInputChars <= 0 {
 		maxInputChars = defaultMaxInputChars
 	}
-	client, headers, err := embedclient.New(endpoint, 30*time.Second)
+	client, headers, err := embedclient.New(endpoint, defaultRequestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +91,16 @@ func NewEmbedder(_ context.Context, endpoint, model string, outputDims, maxInput
 func (e *Embedder) SetMaxInputTokens(n int) {
 	if e != nil && n > 0 {
 		e.window = tokencap.New(e.endpoint, e.client, n)
+	}
+}
+
+// SetRequestTimeout sets the client timeout of every request to the endpoint,
+// the embeddings calls and the tokenize calls of the token window. It covers
+// the wait in the endpoint's queue as well as the model's time. d <= 0 keeps
+// the default. Set it before the embedder is shared.
+func (e *Embedder) SetRequestTimeout(d time.Duration) {
+	if e != nil && d > 0 {
+		e.client.Timeout = d
 	}
 }
 

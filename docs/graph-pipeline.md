@@ -51,6 +51,11 @@ that fits, counted by the endpoint's `POST /tokenize`. An endpoint that cannot
 count gets the byte-capped text with a warning; a 404 or 405 from `/tokenize`
 turns counting off for the life of the process.
 
+Every request to the endpoint has a client timeout of 30 s that includes the wait
+in the endpoint's queue. `graph snapshot -embedding-timeout` raises it for a
+large repo on a CPU server, where up to 24 requests in flight wait for the
+batches ahead of them; the timeout is not part of the snapshot's fingerprint.
+
 ## Snapshot
 
 Owner: `internal/codegraph/engine/snapshot.go`, `hnswcodec.go`.

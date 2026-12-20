@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/rs/zerolog"
@@ -141,5 +142,50 @@ func TestTruncate_LogPreviewCutsOnRuneBoundary(t *testing.T) {
 	}
 	if got := truncate("abcdefgh", 5); got != "abcde…" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// slowServer answers /v1/embeddings after delay, as a llama.cpp server does
+// when the request waits behind others in its queue.
+func slowServer(t *testing.T, delay time.Duration) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"embedding": []float32{1, 0, 0, 0}}}})
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestEmbed_SetRequestTimeoutBoundsTheWaitForTheEndpoint(t *testing.T) {
+	url := slowServer(t, 300*time.Millisecond)
+
+	short, err := NewEmbedder(context.Background(), url, "nomic", 0, 8192, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	short.SetRequestTimeout(50 * time.Millisecond)
+	if _, err := short.EmbedDocument(context.Background(), "x"); err == nil || !strings.Contains(err.Error(), "Client.Timeout") {
+		t.Fatalf("a request slower than the timeout must fail on the client timeout, got %v", err)
+	}
+
+	long, err := NewEmbedder(context.Background(), url, "nomic", 0, 8192, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	long.SetRequestTimeout(5 * time.Second)
+	if _, err := long.EmbedDocument(context.Background(), "x"); err != nil {
+		t.Fatalf("a request slower than the old 30 s default must pass once the timeout is raised: %v", err)
+	}
+}
+
+func TestEmbed_SetRequestTimeoutZeroKeepsTheDefault(t *testing.T) {
+	e, err := NewEmbedder(context.Background(), "http://127.0.0.1:1", "nomic", 0, 8192, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SetRequestTimeout(0)
+	if e.client.Timeout != defaultRequestTimeout {
+		t.Fatalf("timeout = %v, want the default %v", e.client.Timeout, defaultRequestTimeout)
 	}
 }
