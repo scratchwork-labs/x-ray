@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -74,8 +76,10 @@ type stressWorld struct {
 	stop chan struct{}
 	done sync.WaitGroup
 
-	echo          atomic.Bool // a landed write's event arrives before the change is snapshotted
-	recreate      atomic.Bool // a tool recreates a forgotten item as a private one
+	rvMu          sync.Mutex
+	rvFloor       map[string]int // the highest resourceVersion a cell of this name has had
+	echo          atomic.Bool    // a landed write's event arrives before the change is snapshotted
+	recreate      atomic.Bool    // a tool recreates a forgotten item as a private one
 	privSnapsMu   sync.Mutex
 	privSnaps     []ItemSnapshot
 	retries       sync.WaitGroup
@@ -91,8 +95,11 @@ func newStressWorld(t *testing.T) *stressWorld {
 	rec := &changeRecorder{last: map[string]hub.ChangeEvent{}}
 	mem.hub = hub.New(rec)
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
-	w := &stressWorld{t: t, mem: mem, syncer: syncer, c: c, rec: rec, events: make(chan string, 1<<16), stop: make(chan struct{})}
-	note := func(obj client.Object) { w.events <- obj.GetName() }
+	w := &stressWorld{t: t, mem: mem, syncer: syncer, c: c, rec: rec, events: make(chan string, 1<<16), stop: make(chan struct{}), rvFloor: map[string]int{}}
+	note := func(obj client.Object) {
+		w.noteRV(obj)
+		w.events <- obj.GetName()
+	}
 	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
 		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			err := cl.Create(ctx, obj, opts...)
@@ -145,6 +152,44 @@ func newStressWorld(t *testing.T) *stressWorld {
 	w.done.Add(1)
 	go w.controller()
 	return w
+}
+
+// noteRV records the resourceVersion of a cell the cluster has just taken.
+func (w *stressWorld) noteRV(obj client.Object) {
+	rv, err := strconv.Atoi(obj.GetResourceVersion())
+	if err != nil {
+		return
+	}
+	w.rvMu.Lock()
+	defer w.rvMu.Unlock()
+	w.rvFloor[obj.GetName()] = max(w.rvFloor[obj.GetName()], rv)
+}
+
+// create makes the cell, then touches it until its resourceVersion is above any
+// the name has had: an API server's resourceVersions never repeat, the fake
+// client's start again at 1 for a recreated cell.
+func (w *stressWorld) create(cell *mcell.MemoryCell) bool {
+	ctx := context.Background()
+	w.rvMu.Lock()
+	floor := w.rvFloor[cell.Name]
+	w.rvMu.Unlock()
+	if w.c.Create(ctx, cell) != nil {
+		return false
+	}
+	w.noteRV(cell)
+	for {
+		rv, _ := strconv.Atoi(cell.ResourceVersion)
+		if rv > floor {
+			break
+		}
+		cell.Labels = map[string]string{"touch": cell.ResourceVersion}
+		if w.c.Update(ctx, cell) != nil {
+			break
+		}
+		w.noteRV(cell)
+	}
+	w.events <- cell.Name
+	return true
 }
 
 func (w *stressWorld) reconcile(name string) {
@@ -214,21 +259,22 @@ func (w *stressWorld) quiesce() {
 
 // land writes the cell of id as the store holds the item now, as a write that
 // landed in the cluster.
-func (w *stressWorld) land(id string) {
+func (w *stressWorld) land(id string) { w.landAt(id, time.Now()) }
+
+// landAt is land with the stamp the cell carries.
+func (w *stressWorld) landAt(id string, stamp time.Time) {
 	it, ok := w.mem.eng.Get(id)
 	if !ok {
 		return
 	}
 	ctx := context.Background()
 	spec := specOf(viewOf(it), "")
-	spec.UpdatedAt = metav1.Now()
+	spec.UpdatedAt = metav1.NewTime(stamp)
 	key := k8stypes.NamespacedName{Namespace: "ns", Name: cellResourceName(id)}
 	cell := &mcell.MemoryCell{}
 	if err := w.c.Get(ctx, key, cell); apierrors.IsNotFound(err) {
 		cell.Name, cell.Namespace, cell.Spec = key.Name, key.Namespace, spec
-		if w.c.Create(ctx, cell) == nil {
-			w.events <- key.Name
-		}
+		w.create(cell)
 		return
 	}
 	embedding, fingerprint := cell.Spec.Embedding, cell.Annotations[index.FingerprintAnnotation]
@@ -256,9 +302,7 @@ func (w *stressWorld) mutate(rnd *rand.Rand, n int) {
 		cell.Name, cell.Namespace = key.Name, key.Namespace
 		cell.Spec = mcell.MemoryCellSpec{ID: id, Kind: "note", Scope: "public", Title: "Doc",
 			Content: fmt.Sprintf("recreated %d", n), Status: "active", UpdatedAt: metav1.Now()}
-		if w.c.Create(ctx, cell) == nil {
-			w.events <- key.Name
-		}
+		w.create(cell)
 		return
 	}
 	require.NoError(w.t, err)
@@ -323,6 +367,20 @@ func (w *stressWorld) tool(rnd *rand.Rand, n int) {
 	var ids []string
 	if rnd.Intn(4) == 0 {
 		// doc-2 supersedes doc-1: two changes, the retire of doc-1 and the keeper.
+		if landed {
+			// An earlier write of doc-1 is settled first, so the item is stamped
+			// to the nanosecond and the cell, which keeps whole seconds, is read back
+			// as its own write: the retire's echo then looks older than the item.
+			res, errMsg := w.mem.Upsert(ctx, "doc-1", "note", "public", "Doc", fmt.Sprintf("before %d", n), "", "", "", nil, nil)
+			if errMsg != "" {
+				return
+			}
+			if err := persistCell(ctx, w.syncer, res.Item, "ns"); err != nil {
+				w.syncer.undoWrite("ns", res.Snapshot) // another writer got there first
+				return
+			}
+			w.waitIdle()
+		}
 		w.echo.Store(landed)
 		w.echoedNow.Store(false)
 		_, sn, errMsg := w.mem.Supersede(ctx, "doc-1", "doc-2", "note", "public", "Doc", fmt.Sprintf("superseding %d", n), "", "", nil)
@@ -377,6 +435,13 @@ func (w *stressWorld) assertAgrees(id, label string) {
 	assert.Equal(t, cell.Spec.Content, item.Content, label)
 	assert.Equal(t, cell.Spec.Status, item.Status, label)
 	assert.ElementsMatch(t, cell.Spec.Supersedes, item.Supersedes, "%s: supersedes", label)
+	assert.Equal(t, cell.Spec.Scope, item.Scope, "%s: scope", label)
+	if cell.Spec.Scope == "private" {
+		// A tool's write of the private item landed: it is the owner's alone.
+		assert.False(t, vecHeld, "%s: no vector for a private cell", label)
+		assert.True(t, !broadcast || last.Op == "delete", "%s: shared clients were last told %v for a private cell", label, last.Op)
+		return
+	}
 	if cell.Spec.Status != "active" {
 		assert.False(t, vecHeld, "%s: no vector for a retired cell", label)
 		assert.True(t, !broadcast || last.Op == "delete", "%s: shared clients were last told %v for a retired cell", label, last.Op)
@@ -402,6 +467,9 @@ func (w *stressWorld) assertAgrees(id, label string) {
 // with the cluster's latest version.
 func TestUndoWrite_RacesReconcilesAndConvergesToTheCluster(t *testing.T) {
 	iterations := 60
+	if n, err := strconv.Atoi(os.Getenv("XRAY_STRESS_ITERATIONS")); err == nil {
+		iterations = n
+	}
 	if testing.Short() {
 		iterations = 10
 	}
@@ -449,8 +517,12 @@ func TestUndoWrite_RacesReconcilesAndConvergesToTheCluster(t *testing.T) {
 			}
 			t.Logf("last broadcasts: %q", h)
 			for _, id := range stressIDs {
+				cell := &mcell.MemoryCell{}
+				if err := w.c.Get(context.Background(), k8stypes.NamespacedName{Namespace: "ns", Name: cellResourceName(id)}, cell); err == nil {
+					t.Logf("%s cell: rv=%s status=%s content=%q supersedes=%v updated=%s embedded=%v", id, cell.ResourceVersion, cell.Spec.Status, cell.Spec.Content, cell.Spec.Supersedes, cell.Spec.UpdatedAt, cell.Spec.Embedding != "")
+				}
 				if it := w.mem.GetItem(id); it != nil {
-					t.Logf("%s item: scope=%s status=%s content=%q tags=%v updated=%s", id, it.Scope, it.Status, it.Content, it.Tags, it.UpdatedAt)
+					t.Logf("%s item: scope=%s status=%s content=%q supersedes=%v updated=%s", id, it.Scope, it.Status, it.Content, it.Supersedes, it.UpdatedAt)
 				}
 			}
 			w.rec.mu.Unlock()
