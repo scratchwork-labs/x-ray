@@ -41,6 +41,9 @@ func persistCell(ctx context.Context, s *CellSyncer, it *MemoryItem, ns string) 
 	return s.Persist(ctx, it, ns)
 }
 
+// maxUndoMirrors bounds the reads of one cell in undoWrite.
+const maxUndoMirrors = 5
+
 // undoWrite takes snaps back in memory after their persist failed, then
 // mirrors the cell each one stands for as the cache holds it. The undo puts
 // back what the store held before the write; the cell is what the cluster says
@@ -48,23 +51,34 @@ func persistCell(ctx context.Context, s *CellSyncer, it *MemoryItem, ns string) 
 // the persist window and Mirror skipped it as older than the pending write, or
 // when a timed-out write landed after all. Mirroring with the cell's
 // resourceVersion leaves memory saying what the cluster says.
+//
+// A reconcile may mirror a newer version while this one runs, so the cell is
+// read again after each mirror until the version read is the one just mirrored:
+// the cache only moves forward, so the last mirror is the newest. A cell the
+// mirror changes has its vector taken from the cell's own embedding, or dropped.
 func (s *CellSyncer) undoWrite(ctx context.Context, ns string, snaps ...ItemSnapshot) {
 	s.memory.UndoWrite(snaps...)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cellWriteTimeout)
 	defer cancel()
 	for _, snap := range snaps {
-		cell := &mcell.MemoryCell{}
-		err := s.Get(ctx, k8stypes.NamespacedName{Namespace: ns, Name: cellResourceName(snap.ID)}, cell)
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				s.logger.Warn().Err(err).Str("id", snap.ID).Msg("undo: read cell failed; the cell watch reconciles it")
+		mirrored := ""
+		for range maxUndoMirrors {
+			cell := &mcell.MemoryCell{}
+			err := s.Get(ctx, k8stypes.NamespacedName{Namespace: ns, Name: cellResourceName(snap.ID)}, cell)
+			if err != nil {
+				if !apierrors.IsNotFound(err) {
+					s.logger.Warn().Err(err).Str("id", snap.ID).Msg("undo: read cell failed; the cell watch reconciles it")
+				}
+				break
 			}
-			continue
+			if cell.Spec.Kind == "system_configuration" || cell.ResourceVersion == mirrored {
+				break
+			}
+			mirrored = cell.ResourceVersion
+			if s.memory.MirrorCell(cell) {
+				s.memory.seedMirrored(cell)
+			}
 		}
-		if cell.Spec.Kind == "system_configuration" {
-			continue
-		}
-		s.memory.MirrorCell(cell)
 	}
 }
 

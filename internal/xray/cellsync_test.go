@@ -635,11 +635,13 @@ func TestCellToItem_ReadsProvenance(t *testing.T) {
 // Create, Update and Delete are returned as the call's error without reaching
 // the fake. Block makes Create, Update and Delete wait for the call's context
 // and return its error. CreateThenFail performs the Create, then returns
-// context.DeadlineExceeded: the write landed but the caller is told it did not.
+// context.DeadlineExceeded: the write landed but the caller is told it did not;
+// UpdateThenFail does the same for an Update.
 type refuseMode struct {
 	Create, Update, Delete error
 	Block                  bool
 	CreateThenFail         bool
+	UpdateThenFail         bool
 }
 
 // newFakeCellClient builds a fake client that knows the MemoryCell scheme.
@@ -683,7 +685,13 @@ func refusingCellSyncer(t *testing.T, mem *MemoryStore, mode refuseMode) (*CellS
 			if mode.Update != nil {
 				return mode.Update
 			}
-			return c.Update(ctx, obj, opts...)
+			if err := c.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if mode.UpdateThenFail {
+				return context.DeadlineExceeded
+			}
+			return nil
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if mode.Block {

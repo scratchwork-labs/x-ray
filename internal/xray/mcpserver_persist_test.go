@@ -303,7 +303,11 @@ func TestMCPUpsert_TimeoutAfterCreateLanded(t *testing.T) {
 	assert.Contains(t, out["error"], "may still have been written")
 	undoEmbeds()
 	require.NotNil(t, cellOf(t, fakeClient, "landed-note"), "the create landed")
-	assert.Len(t, storeState(mem), len(before)+1, "the undo mirrors the landed cell, without waiting for its event")
+	it, ok := mem.eng.Get("landed-note")
+	require.True(t, ok, "the undo mirrors the landed cell, without waiting for its event")
+	assert.True(t, it.CellOriginated, "held from the cell, not the unpersisted local copy")
+	assert.Equal(t, cellOf(t, fakeClient, "landed-note").ResourceVersion, it.ResourceVersion)
+	assert.Len(t, storeState(mem), len(before)+1)
 
 	reconcile(t, syncer, cellResourceName("landed-note"))
 	got := mem.Get("landed-note")

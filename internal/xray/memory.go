@@ -1276,6 +1276,21 @@ func (s *MemoryStore) MirrorCell(cell *mcell.MemoryCell) bool {
 	return changed
 }
 
+// seedMirrored sets the vector of a cell MirrorCell just took: an active public
+// cell whose stored embedding is current for its text goes into the vector index
+// as it is, with no embedder call; any other leaves the index.
+func (s *MemoryStore) seedMirrored(cell *mcell.MemoryCell) {
+	if item := itemOfCell(cell); s.cells != nil && cell.Spec.Embedding != "" && item.IsActive() && !memstore.IsPrivateItem(item) {
+		doc := entryOfCell(cell)
+		vec, err := index.DecodeEmbedding(cell.Spec.Embedding)
+		if err == nil && cell.Annotations[index.FingerprintAnnotation] == s.cells.EmbeddingFingerprint(doc, cell.Spec.Embedding) &&
+			s.cells.SeedFromEmbedding(doc, vec) {
+			return
+		}
+	}
+	s.dropVector(cell.Spec.ID)
+}
+
 // dropVector takes a cell out of the vector index.
 func (s *MemoryStore) dropVector(id string) {
 	if s.cells != nil {
