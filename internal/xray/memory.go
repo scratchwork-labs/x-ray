@@ -70,6 +70,9 @@ type MemoryStore struct {
 	logger   zerolog.Logger
 	hub      *hub.Hub
 
+	// pubMu orders the announcements of changes to connected clients (announce).
+	pubMu sync.Mutex
+
 	// instance is the identity of this instance, written as the Subject of a
 	// private item, whose owner is its user: tag. Empty for a single-instance
 	// server.
@@ -279,27 +282,42 @@ func (s *MemoryStore) publishChange(op string, item *memstore.Item, _, _ string)
 	if op != "upsert" || item == nil || item.Kind == "system_configuration" {
 		return
 	}
-	if !item.IsActive() {
-		// A retired item leaves every client's view, as a deleted one does.
-		s.publishDelete(*item)
-		return
-	}
-	evt := hub.ChangeEvent{Op: "upsert", Item: viewOf(*item)}
-	if memstore.IsPrivateItem(*item) {
-		if owner := memstore.PrivateOwner(*item); owner != "" {
-			s.hub.PublishChangeTo(owner, evt)
-		}
-		return
-	}
-	s.hub.PublishChange(evt)
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	s.announce(*item)
 }
 
 // publishDelete tells connected clients an item is gone: its owner alone if it
 // was private, so a bare id does not reveal that a note existed.
 func (s *MemoryStore) publishDelete(it memstore.Item) {
-	evt := hub.ChangeEvent{Op: "delete", ID: it.ID, Kind: it.Kind}
-	if memstore.IsPrivateItem(it) {
-		if owner := memstore.PrivateOwner(it); owner != "" {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	s.announce(it)
+}
+
+// announce tells connected clients what the store holds for the id of seen, as
+// it holds it now: an active item as an upsert, a retired or missing one as a
+// delete. Reading the state and sending are one step under pubMu, which a change
+// is announced under after it is made, so whichever announcement is sent last
+// says what the store says last: announcing a captured copy instead would let a
+// slower announcer overtake a newer one. seen is the copy the caller has, which
+// names the audience of a delete when the store holds nothing.
+func (s *MemoryStore) announce(seen memstore.Item) {
+	cur, held := s.eng.Get(seen.ID)
+	if !held {
+		cur = seen
+	}
+	if cur.Kind == "system_configuration" {
+		return
+	}
+	private := memstore.IsPrivateItem(cur)
+	owner := memstore.PrivateOwner(cur)
+	evt := hub.ChangeEvent{Op: "delete", ID: cur.ID, Kind: cur.Kind}
+	if held && cur.IsActive() {
+		evt = hub.ChangeEvent{Op: "upsert", Item: viewOf(cur)}
+	}
+	if private {
+		if owner != "" {
 			s.hub.PublishChangeTo(owner, evt)
 		}
 		return
@@ -726,8 +744,7 @@ func (s *MemoryStore) SetLinks(id string, links []mcell.ThoughtLink) bool {
 // vector goes too, whether or not the item was held here: a vector left behind
 // keeps taking top-k slots. A private item's delete reaches only its owner.
 func (s *MemoryStore) Delete(id string) bool {
-	it, held := s.eng.Get(id)
-	s.eng.Delete(id)
+	it, held := s.eng.Remove(id)
 	if s.cells != nil {
 		_ = s.cells.Delete(context.Background(), id)
 	}
@@ -1294,36 +1311,6 @@ func (s *MemoryStore) noteWritten(cell *mcell.MemoryCell, replaced string) {
 	s.eng.NoteWritten(itemOfCell(cell), replaced)
 }
 
-// seedMirrored sets the vector of a cell MirrorCell just took: an active public
-// cell whose stored embedding is current for its text goes into the vector index
-// as it is, with no embedder call; any other leaves the index. It does so only
-// while the store still holds that version of the cell, checked and done under
-// the store's lock: a reconcile that mirrored and seeded a newer one keeps its
-// vector.
-func (s *MemoryStore) seedMirrored(cell *mcell.MemoryCell) {
-	s.eng.WithVersion(cell.Spec.ID, cell.ResourceVersion, func() {
-		if item := itemOfCell(cell); s.cells != nil && cell.Spec.Embedding != "" && item.IsActive() && !memstore.IsPrivateItem(item) {
-			doc := entryOfCell(cell)
-			vec, err := index.DecodeEmbedding(cell.Spec.Embedding)
-			if err == nil && cell.Annotations[index.FingerprintAnnotation] == s.cells.EmbeddingFingerprint(doc, cell.Spec.Embedding) &&
-				s.cells.SeedFromEmbedding(doc, vec) {
-				return
-			}
-		}
-		s.dropVector(cell.Spec.ID)
-	})
-}
-
-// forgetMirrored drops the item of a cell MirrorCell took, and its vector, when
-// the cell has since been deleted: it does so only while the store still holds
-// that version, so a newer one is kept.
-func (s *MemoryStore) forgetMirrored(id, rv string) {
-	if it, ok := s.eng.DeleteIfVersion(id, rv); ok {
-		s.dropVector(id)
-		s.publishDelete(it)
-	}
-}
-
 // dropVector takes a cell out of the vector index.
 func (s *MemoryStore) dropVector(id string) {
 	if s.cells != nil {
@@ -1334,8 +1321,7 @@ func (s *MemoryStore) dropVector(id string) {
 // ForgetCell drops an item whose cell was deleted, here or on another replica,
 // from the store and the vector index.
 func (s *MemoryStore) ForgetCell(id string) {
-	it, held := s.eng.Get(id)
-	s.eng.Delete(id)
+	it, held := s.eng.Remove(id)
 	if s.cells != nil {
 		_ = s.cells.Delete(context.Background(), id)
 	}
@@ -1395,7 +1381,9 @@ func (s *MemoryStore) UndoWrite(snaps ...ItemSnapshot) {
 		if snap.shared && (!item.IsActive() || memstore.IsPrivateItem(item)) {
 			// The write was broadcast as a shared item; what is put back is not
 			// shared, so everyone else loses the item the write showed them.
+			s.pubMu.Lock()
 			s.hub.PublishChange(hub.ChangeEvent{Op: "delete", ID: item.ID, Kind: item.Kind})
+			s.pubMu.Unlock()
 		}
 		seeded := item.IsActive() && !memstore.IsPrivateItem(item) && len(snap.Vector) > 0 &&
 			s.cells != nil && s.cells.SeedFromEmbedding(entryOf(item), snap.Vector)

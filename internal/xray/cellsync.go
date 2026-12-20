@@ -19,6 +19,9 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/cellsync"
@@ -74,6 +77,10 @@ type CellSyncer struct {
 	// leader makes (ADR-068).
 	leader func() bool
 
+	// requeue carries the cells a write tool asks to have reconciled again after
+	// it undid a write (see undoWrite); SetupWithManager feeds it to the controller.
+	requeue chan event.GenericEvent
+
 	// writeMu serializes the write tools: each holds it from the store change
 	// through the cell persist and any undo (see lockCellWrites).
 	writeMu sync.Mutex
@@ -85,6 +92,8 @@ func NewCellSyncer(c client.Client, memory *MemoryStore, logger zerolog.Logger) 
 		memory: memory,
 		logger: logger.With().Str("component", "cellsync").Logger(),
 		ids:    make(map[string]string),
+
+		requeue: make(chan event.GenericEvent, 1024),
 	}
 }
 
@@ -742,6 +751,7 @@ func cellResourceName(id string) string {
 func (s *CellSyncer) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&mcell.MemoryCell{}).
+		WatchesRawSource(source.Channel(s.requeue, &handler.EnqueueRequestForObject{})).
 		Complete(s)
 }
 

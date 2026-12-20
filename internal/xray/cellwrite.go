@@ -12,7 +12,7 @@ import (
 
 	"github.com/rs/zerolog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	k8stypes "k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 )
@@ -41,51 +41,38 @@ func persistCell(ctx context.Context, s *CellSyncer, it *MemoryItem, ns string) 
 	return s.Persist(ctx, it, ns)
 }
 
-// maxUndoMirrors bounds the reads of one cell in undoWrite.
-const maxUndoMirrors = 5
-
-// undoWrite takes snaps back in memory after their persist failed, then
-// mirrors the cell each one stands for as the cache holds it. The undo puts
-// back what the store held before the write; the cell is what the cluster says
-// now. They differ when a restore of the cell (a GitOps controller) arrived in
-// the persist window and Mirror skipped it as older than the pending write, or
-// when a timed-out write landed after all. Mirroring with the cell's
-// resourceVersion leaves memory saying what the cluster says.
-//
-// A reconcile may mirror a newer version while this one runs, so the cell is
-// read again after each mirror until the version read is the one just mirrored:
-// the cache only moves forward, so the last mirror is the newest. A cell the
-// mirror changes has its vector taken from the cell's own embedding, or dropped,
-// unless a reconcile has mirrored a newer version since. A cell that is gone on
-// a re-read was deleted after the copy mirrored last was read: that copy is
-// forgotten, if the store still holds it.
-func (s *CellSyncer) undoWrite(ctx context.Context, ns string, snaps ...ItemSnapshot) {
+// undoWrite takes snaps back in memory after their persist failed, and has the
+// reconcile path bring each cell to what the cluster says now. The undo puts
+// back what the store held before the write, with the cell version seen then;
+// the cell may differ: a restore of it (a GitOps controller) may have arrived in
+// the persist window and been skipped as older than the pending write, or a
+// timed-out write may have landed, or the cell may be gone. Only the reconcile
+// path mirrors cells into the store and the vector index, one reconcile of a
+// cell at a time, so the undo does not: it queues a reconcile of each cell, which
+// reads the cache and applies the newest version, or forgets the item of a cell
+// that is gone.
+func (s *CellSyncer) undoWrite(ns string, snaps ...ItemSnapshot) {
 	s.memory.UndoWrite(snaps...)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cellWriteTimeout)
-	defer cancel()
 	for _, snap := range snaps {
-		mirrored := ""
-		for range maxUndoMirrors {
-			cell := &mcell.MemoryCell{}
-			err := s.Get(ctx, k8stypes.NamespacedName{Namespace: ns, Name: cellResourceName(snap.ID)}, cell)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					// The cell was deleted after the copy mirrored last was read, and
-					// its delete event has been consumed: that copy must not outlive it.
-					s.memory.forgetMirrored(snap.ID, mirrored)
-				} else {
-					s.logger.Warn().Err(err).Str("id", snap.ID).Msg("undo: read cell failed; the cell watch reconciles it")
-				}
-				break
-			}
-			if cell.Spec.Kind == "system_configuration" || cell.ResourceVersion == mirrored {
-				break
-			}
-			mirrored = cell.ResourceVersion
-			if s.memory.MirrorCell(cell) {
-				s.memory.seedMirrored(cell)
-			}
-		}
+		name := cellResourceName(snap.ID)
+		s.idsMu.Lock()
+		s.ids[name] = snap.ID // a delete carries only the name
+		s.idsMu.Unlock()
+		s.requeueCell(ns, name)
+	}
+}
+
+// requeueCell asks the controller to reconcile the cell ns/name again. The
+// buffer is large; when it is full the request waits on its own goroutine rather
+// than blocking a write tool.
+func (s *CellSyncer) requeueCell(ns, name string) {
+	cell := &mcell.MemoryCell{}
+	cell.Namespace, cell.Name = ns, name
+	evt := event.GenericEvent{Object: cell}
+	select {
+	case s.requeue <- evt:
+	default:
+		go func() { s.requeue <- evt }()
 	}
 }
 
@@ -145,7 +132,7 @@ func persistInOrder(ctx context.Context, logger zerolog.Logger, s *CellSyncer, n
 	for i, it := range items {
 		if err := persistCell(ctx, s, it, ns); err != nil {
 			logger.Error().Err(err).Str("id", it.ID).Msg("persist cell CR failed")
-			s.undoWrite(ctx, ns, snaps[i:]...)
+			s.undoWrite(ns, snaps[i:]...)
 			out.Err = err
 			for _, rest := range items[i:] {
 				out.Failed = append(out.Failed, rest.ID)

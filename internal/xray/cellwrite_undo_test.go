@@ -2,7 +2,6 @@ package xray
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/index"
 )
 
 // undoRaceFixture reconciles a GitOps manifest (active, stamped an hour ago)
@@ -34,6 +34,22 @@ func undoRaceFixture(t *testing.T, syncer *CellSyncer, c client.Client) (ctrl.Re
 	require.NoError(t, err)
 	require.Equal(t, "active", syncer.memory.GetItem("doc-1").Status)
 	return req, key
+}
+
+// drainRequeue runs the reconciles the undos queued, as the controller does, and
+// reports how many there were.
+func drainRequeue(t *testing.T, syncer *CellSyncer) int {
+	t.Helper()
+	n := 0
+	for {
+		select {
+		case e := <-syncer.requeue:
+			reconcile(t, syncer, e.Object.GetName())
+			n++
+		default:
+			return n
+		}
+	}
 }
 
 // setCluster rewrites the cell as the cluster holds it: a status and a stamp,
@@ -56,6 +72,7 @@ func TestMCPExpire_RefusedThenGitOpsRestoreIsActive(t *testing.T) {
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "doc-1"})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 	assertNotSaved(t, out, "not saved: refused:")
 	require.Equal(t, "active", mem.GetItem("doc-1").Status, "undone")
 
@@ -101,70 +118,8 @@ func TestMCPUpsert_RefusedAfterRestoreInPersistWindowIsActive(t *testing.T) {
 		"content": "Access to production requires a ticket and a reviewer."})
 
 	assertNotSaved(t, out, "not saved: refused:")
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 	assert.Equal(t, "active", mem.GetItem("doc-1").Status, "memory follows the cluster, not the item the write began from")
-}
-
-// The undo reads the cell, a reconcile mirrors a newer version of it, and the
-// version read first is mirrored after it: the undo reads again and ends on the
-// newest.
-func TestUndoWrite_ReadsAgainWhenAReconcileMirroredANewerVersion(t *testing.T) {
-	ctx := context.Background()
-	mem := NewMemoryStore()
-	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
-	req, key := undoRaceFixture(t, syncer, c)
-
-	_, snaps := mem.Expire("doc-1")
-	setCluster(t, c, key, "stale", time.Now()) // the write landed after all
-
-	var armed atomic.Bool
-	armed.Store(true)
-	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
-		Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if err := cl.Get(ctx, k, obj, opts...); err != nil || !armed.CompareAndSwap(true, false) {
-				return err
-			}
-			read := obj.DeepCopyObject() // the version the undo holds
-			setCluster(t, c, key, "active", time.Now().Add(-time.Hour))
-			_, err := syncer.Reconcile(ctx, req) // a newer version is mirrored meanwhile
-			require.NoError(t, err)
-			obj.(*mcell.MemoryCell).Spec = read.(*mcell.MemoryCell).Spec
-			obj.SetResourceVersion(read.(metav1.Object).GetResourceVersion())
-			return nil
-		},
-	})
-
-	syncer.undoWrite(ctx, "ns", snaps...)
-	assert.Equal(t, "active", mem.GetItem("doc-1").Status, "the newest version, not the one read first")
-}
-
-// The cell the undo mirrors brings its own vector, from its stored embedding, with
-// no embedder request; the vector of the item the write began from is not kept.
-func TestUndoWrite_SeedsTheMirroredCellFromItsEmbedding(t *testing.T) {
-	ctx := context.Background()
-	mem, calls := newSemanticStore(t)
-	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
-	req, key := undoRaceFixture(t, syncer, c) // the reconcile embeds the cell and stores the vector
-	require.NotEmpty(t, cellOf(t, c, "doc-1").Spec.Embedding)
-
-	item, _ := mem.Expire("doc-1")
-	require.NotNil(t, item)
-	setCluster(t, c, key, "stale", time.Now())
-	_, err := syncer.Reconcile(ctx, req)
-	require.NoError(t, err)
-	_, held := mem.cells.Embedding("doc-1")
-	require.False(t, held, "a retired cell is out of the vector index")
-
-	res, errMsg := mem.Upsert(ctx, "doc-1", "stable_fact", "public", "Access policy", "Access to production requires a ticket and a reviewer.", "policy", "", "", nil, nil)
-	require.Empty(t, errMsg)
-	setCluster(t, c, key, "active", time.Now().Add(-time.Hour)) // Flux restores the manifest, embedding and all
-	requests := calls.Load()
-
-	syncer.undoWrite(ctx, "ns", res.Snapshot)
-
-	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
-	_, held = mem.cells.Embedding("doc-1")
-	assert.True(t, held, "the restored cell is searchable by meaning")
-	assert.Equal(t, requests, calls.Load(), "no embedder request")
 }
 
 // ── one test per undo call site: each fails if the site goes back to MemoryStore.UndoWrite ──
@@ -189,6 +144,7 @@ func TestMCPExpire_TimeoutAfterUpdateLandedFollowsTheCell(t *testing.T) {
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "old"})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 
 	assertNotSaved(t, out, "not saved: timeout:")
 	require.Equal(t, "stale", cellOf(t, c, "old").Spec.Status)
@@ -203,6 +159,7 @@ func TestMCPConsolidate_TimeoutAfterUpdateLandedFollowsTheCells(t *testing.T) {
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "consolidate_memory", map[string]any{"apply": true})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 
 	assertNotSaved(t, out, "not saved: timeout:")
 	retired := 0
@@ -236,6 +193,7 @@ func TestVoiceUpsert_TimeoutAfterCreateLandedFollowsTheCell(t *testing.T) {
 
 	result, err := persistVoiceTool(t, mem, syncer, user, "upsert_memory").handler(context.Background(),
 		map[string]any{"kind": "note", "scope": "private", "title": "Voice note", "content": "a note whose create landed"})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 
 	require.NoError(t, err)
 	assert.Contains(t, result, `"error":"not saved: timeout:`)
@@ -249,6 +207,7 @@ func TestVoiceSave_TimeoutAfterCreateLandedFollowsTheCell(t *testing.T) {
 
 	result, err := persistVoiceTool(t, mem, syncer, user, "save_memory").handler(context.Background(),
 		map[string]any{"title": "Session", "content": "what this session decided", "kind": "episodic"})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 
 	require.NoError(t, err)
 	assert.Contains(t, result, `"error":"not saved: timeout:`)
@@ -304,6 +263,7 @@ func TestUndoWrite_EventInsidePersistWindowThenRefusedFollowsTheCluster(t *testi
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "doc-1"})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 
 	assertNotSaved(t, out, "not saved: timeout:")
 	require.Equal(t, "stale", cellOf(t, c, "doc-1").Spec.Status)
@@ -346,69 +306,64 @@ func TestMCPExpire_NoteTimeoutAfterUpdateLandedFollowsTheCell(t *testing.T) {
 	srv, sid := persistServer(t, mem, syncer)
 
 	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "note-1"})
+	require.Positive(t, drainRequeue(t, syncer), "the undo queued a reconcile")
 
 	assertNotSaved(t, out, "not saved: timeout:")
 	require.Equal(t, "stale", cellOf(t, c, "note-1").Spec.Status)
 	assert.Equal(t, "stale", mem.GetItem("note-1").Status, "memory follows the landed cell")
 }
 
-// The undo reads a cell, the cell is deleted and its delete reconciled, and the
-// undo then mirrors the copy it read. The next read finds nothing: the copy must
-// not outlive the cell's deletion.
-func TestUndoWrite_ForgetsTheMirroredCopyOfACellDeletedAfterTheRead(t *testing.T) {
-	ctx := context.Background()
+// The cell is deleted and the undo puts the item back before the delete event
+// is reconciled; the reconcile the undo queues finds the cell gone and forgets the
+// item, though no earlier reconcile of the cell is known to this process.
+func TestUndoWrite_ForgetsTheItemOfACellDeletedBeforeItsEvent(t *testing.T) {
 	mem := NewMemoryStore()
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
-	req, key := undoRaceFixture(t, syncer, c)
+	undoRaceFixture(t, syncer, c)
 	_, snaps := mem.Expire("doc-1")
-	setCluster(t, c, key, "stale", time.Now()) // the write landed after all
+	require.NoError(t, c.Delete(context.Background(), cellOf(t, c, "doc-1")))
+	syncer.idsMu.Lock()
+	delete(syncer.ids, cellResourceName("doc-1"))
+	syncer.idsMu.Unlock()
 
-	var armed atomic.Bool
-	armed.Store(true)
-	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
-		Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if err := cl.Get(ctx, k, obj, opts...); err != nil || !armed.CompareAndSwap(true, false) {
-				return err
-			}
-			gone := &mcell.MemoryCell{}
-			gone.Name, gone.Namespace = obj.GetName(), obj.GetNamespace()
-			require.NoError(t, cl.Delete(ctx, gone)) // deleted after the read
-			_, err := syncer.Reconcile(ctx, req)     // and its event consumed
-			require.NoError(t, err)
-			return nil
-		},
-	})
+	syncer.undoWrite("ns", snaps...)
+	require.NotNil(t, mem.GetItem("doc-1"), "the undo put the item back")
+	require.Equal(t, 1, drainRequeue(t, syncer))
 
-	syncer.undoWrite(ctx, "ns", snaps...)
-
-	assert.Nil(t, mem.GetItem("doc-1"), "the deleted cell's item is gone")
+	assert.Nil(t, mem.GetItem("doc-1"), "the reconcile finds the cell gone")
 }
 
-// A reconcile has mirrored and seeded a newer version of the cell than the one
-// the undo mirrored: the undo's seeding of its older copy leaves that vector.
-func TestSeedMirrored_KeepsTheVectorOfANewerVersion(t *testing.T) {
+// The undo puts back the item and queues a reconcile; that reconcile seeds the
+// vector of the cell as the cluster holds it, from its stored embedding and with
+// no embedder request.
+func TestUndoWrite_ReconcileSeedsTheVectorFromTheCellsEmbedding(t *testing.T) {
 	ctx := context.Background()
-	mem, _ := newSemanticStore(t)
+	mem, calls := newSemanticStore(t)
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
-	req, _ := undoRaceFixture(t, syncer, c)
-	older := cellOf(t, c, "doc-1")
-	require.NotEmpty(t, older.Spec.Embedding)
-	oldVec, held := mem.cells.Embedding("doc-1")
-	require.True(t, held)
+	req, key := undoRaceFixture(t, syncer, c) // the reconcile embeds the cell and stores the vector
+	require.NotEmpty(t, cellOf(t, c, "doc-1").Spec.Embedding)
 
-	newer := cellOf(t, c, "doc-1")
-	newer.Spec.Content = "Access to production requires a ticket and a reviewer."
-	newer.Spec.UpdatedAt = metav1.NewTime(time.Now())
-	require.NoError(t, c.Update(ctx, newer))
-	_, err := syncer.Reconcile(ctx, req) // mirrors the newer version and embeds it
+	item, _ := mem.Expire("doc-1")
+	require.NotNil(t, item)
+	setCluster(t, c, key, "stale", time.Now())
+	_, err := syncer.Reconcile(ctx, req)
 	require.NoError(t, err)
-	newVec, held := mem.cells.Embedding("doc-1")
-	require.True(t, held)
-	require.NotEqual(t, oldVec, newVec)
+	_, held := mem.cells.Embedding("doc-1")
+	require.False(t, held, "a retired cell is out of the vector index")
 
-	mem.seedMirrored(older) // the undo, late with the older copy
+	res, errMsg := mem.Upsert(ctx, "doc-1", "stable_fact", "public", "Access policy", "Access to production requires a ticket and a reviewer.", "policy", "", "", nil, nil)
+	require.Empty(t, errMsg)
+	setCluster(t, c, key, "active", time.Now().Add(-time.Hour)) // Flux restores the manifest, embedding and all
+	requests := calls.Load()
 
+	syncer.undoWrite("ns", res.Snapshot)
+	require.Equal(t, 1, drainRequeue(t, syncer))
+
+	assert.Equal(t, "active", mem.GetItem("doc-1").Status)
 	got, held := mem.cells.Embedding("doc-1")
-	require.True(t, held)
-	assert.Equal(t, newVec, got, "the newer version keeps its vector")
+	require.True(t, held, "the restored cell is searchable by meaning")
+	stored, err := index.DecodeEmbedding(cellOf(t, c, "doc-1").Spec.Embedding)
+	require.NoError(t, err)
+	assert.Equal(t, stored, got, "the vector is the cell's own")
+	assert.Equal(t, requests, calls.Load(), "no embedder request")
 }

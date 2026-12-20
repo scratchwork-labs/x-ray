@@ -872,18 +872,26 @@ func (s *Store) PruneInvalidLinks() int {
 
 // Delete removes a single memory item by ID.
 func (s *Store) Delete(id string) bool {
+	_, ok := s.Remove(id)
+	return ok
+}
+
+// Remove is Delete that returns the item it removed, read and removed under one
+// hold of the lock: a host that announces the removal names the item that was
+// removed, and an item put in between is not removed unannounced.
+func (s *Store) Remove(id string) (Item, bool) {
 	s.mu.Lock()
 	// Captured before the delete: a delete carries no item, and notifyChange
 	// needs the kind.
 	item, ok := s.cells[id]
 	if !ok {
 		s.mu.Unlock()
-		return false
+		return Item{}, false
 	}
 	s.deleteLocked(id)
 	s.mu.Unlock()
 	s.notifyChange("delete", nil, id, item.Kind)
-	return true
+	return item, true
 }
 
 // DeleteIfStored is Delete, but only while the item held under id was last
@@ -901,37 +909,6 @@ func (s *Store) DeleteIfStored(id string, stored time.Time) (Item, bool) {
 	s.mu.Unlock()
 	s.notifyChange("delete", nil, id, item.Kind)
 	return item, true
-}
-
-// DeleteIfVersion is Delete, but only while the item held under id is the cell
-// version rv (a non-empty resourceVersion Mirror took), read and removed under
-// one hold of the lock: a host drops a copy it mirrored of a cell that has since
-// been deleted without removing a newer one. It returns the item it removed.
-func (s *Store) DeleteIfVersion(id, rv string) (Item, bool) {
-	s.mu.Lock()
-	item, ok := s.cells[id]
-	if rv == "" || !ok || item.ResourceVersion != rv {
-		s.mu.Unlock()
-		return Item{}, false
-	}
-	s.deleteLocked(id)
-	s.mu.Unlock()
-	s.notifyChange("delete", nil, id, item.Kind)
-	return item, true
-}
-
-// WithVersion runs fn while the item held under id is the cell version rv (a
-// non-empty resourceVersion), holding the store's read lock: a mirror of another
-// version waits until fn returns. It reports whether fn ran. fn must not call
-// the store.
-func (s *Store) WithVersion(id, rv string, fn func()) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if item, ok := s.cells[id]; rv == "" || !ok || item.ResourceVersion != rv {
-		return false
-	}
-	fn()
-	return true
 }
 
 // deleteLocked removes id and its index entries. The caller holds s.mu and,

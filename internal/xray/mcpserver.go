@@ -399,7 +399,7 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if syncer != nil {
 			if err := persistCell(ctx, syncer, result.Item, namespace); err != nil {
 				logger.Error().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
-				syncer.undoWrite(ctx, namespace, result.Snapshot)
+				syncer.undoWrite(namespace, result.Snapshot)
 				return mcp.NewToolResultText(errJSON(notSavedMsg(err))), nil
 			}
 		}
@@ -532,7 +532,7 @@ func NewMCPServer(memory *MemoryStore, logger zerolog.Logger, getToken func() st
 		if syncer != nil {
 			if err := persistCell(ctx, syncer, expired, namespace); err != nil {
 				logger.Error().Err(err).Str("id", expired.ID).Msg("persist cell CR failed")
-				syncer.undoWrite(ctx, namespace, snaps...)
+				syncer.undoWrite(namespace, snaps...)
 				return mcp.NewToolResultText(errJSON(notSavedMsg(err))), nil
 			}
 		}

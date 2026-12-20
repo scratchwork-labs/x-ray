@@ -740,7 +740,7 @@ func defUpsertMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHas
 			if syncer != nil {
 				if err := persistCell(ctx, syncer, result.Item, namespace); err != nil {
 					syncer.logger.Error().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
-					syncer.undoWrite(ctx, namespace, result.Snapshot)
+					syncer.undoWrite(namespace, result.Snapshot)
 					return errJSON(notSavedMsg(err)), nil
 				}
 			}
@@ -959,7 +959,7 @@ func defSaveMemory(memory *MemoryStore, syncer *CellSyncer, namespace, userHash 
 			if syncer != nil {
 				if err := persistCell(ctx, syncer, result.Item, namespace); err != nil {
 					syncer.logger.Error().Err(err).Str("id", result.ID).Msg("persist cell CR failed")
-					syncer.undoWrite(ctx, namespace, result.Snapshot)
+					syncer.undoWrite(namespace, result.Snapshot)
 					return errJSON(notSavedMsg(err)), nil
 				}
 			}
