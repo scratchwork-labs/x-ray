@@ -351,3 +351,64 @@ func TestMCPExpire_NoteTimeoutAfterUpdateLandedFollowsTheCell(t *testing.T) {
 	require.Equal(t, "stale", cellOf(t, c, "note-1").Spec.Status)
 	assert.Equal(t, "stale", mem.GetItem("note-1").Status, "memory follows the landed cell")
 }
+
+// The undo reads a cell, the cell is deleted and its delete reconciled, and the
+// undo then mirrors the copy it read. The next read finds nothing: the copy must
+// not outlive the cell's deletion.
+func TestUndoWrite_ForgetsTheMirroredCopyOfACellDeletedAfterTheRead(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	req, key := undoRaceFixture(t, syncer, c)
+	_, snaps := mem.Expire("doc-1")
+	setCluster(t, c, key, "stale", time.Now()) // the write landed after all
+
+	var armed atomic.Bool
+	armed.Store(true)
+	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, k, obj, opts...); err != nil || !armed.CompareAndSwap(true, false) {
+				return err
+			}
+			gone := &mcell.MemoryCell{}
+			gone.Name, gone.Namespace = obj.GetName(), obj.GetNamespace()
+			require.NoError(t, cl.Delete(ctx, gone)) // deleted after the read
+			_, err := syncer.Reconcile(ctx, req)     // and its event consumed
+			require.NoError(t, err)
+			return nil
+		},
+	})
+
+	syncer.undoWrite(ctx, "ns", snaps...)
+
+	assert.Nil(t, mem.GetItem("doc-1"), "the deleted cell's item is gone")
+}
+
+// A reconcile has mirrored and seeded a newer version of the cell than the one
+// the undo mirrored: the undo's seeding of its older copy leaves that vector.
+func TestSeedMirrored_KeepsTheVectorOfANewerVersion(t *testing.T) {
+	ctx := context.Background()
+	mem, _ := newSemanticStore(t)
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
+	req, _ := undoRaceFixture(t, syncer, c)
+	older := cellOf(t, c, "doc-1")
+	require.NotEmpty(t, older.Spec.Embedding)
+	oldVec, held := mem.cells.Embedding("doc-1")
+	require.True(t, held)
+
+	newer := cellOf(t, c, "doc-1")
+	newer.Spec.Content = "Access to production requires a ticket and a reviewer."
+	newer.Spec.UpdatedAt = metav1.NewTime(time.Now())
+	require.NoError(t, c.Update(ctx, newer))
+	_, err := syncer.Reconcile(ctx, req) // mirrors the newer version and embeds it
+	require.NoError(t, err)
+	newVec, held := mem.cells.Embedding("doc-1")
+	require.True(t, held)
+	require.NotEqual(t, oldVec, newVec)
+
+	mem.seedMirrored(older) // the undo, late with the older copy
+
+	got, held := mem.cells.Embedding("doc-1")
+	require.True(t, held)
+	assert.Equal(t, newVec, got, "the newer version keeps its vector")
+}

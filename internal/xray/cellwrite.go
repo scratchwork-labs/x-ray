@@ -55,7 +55,10 @@ const maxUndoMirrors = 5
 // A reconcile may mirror a newer version while this one runs, so the cell is
 // read again after each mirror until the version read is the one just mirrored:
 // the cache only moves forward, so the last mirror is the newest. A cell the
-// mirror changes has its vector taken from the cell's own embedding, or dropped.
+// mirror changes has its vector taken from the cell's own embedding, or dropped,
+// unless a reconcile has mirrored a newer version since. A cell that is gone on
+// a re-read was deleted after the copy mirrored last was read: that copy is
+// forgotten, if the store still holds it.
 func (s *CellSyncer) undoWrite(ctx context.Context, ns string, snaps ...ItemSnapshot) {
 	s.memory.UndoWrite(snaps...)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cellWriteTimeout)
@@ -66,7 +69,11 @@ func (s *CellSyncer) undoWrite(ctx context.Context, ns string, snaps ...ItemSnap
 			cell := &mcell.MemoryCell{}
 			err := s.Get(ctx, k8stypes.NamespacedName{Namespace: ns, Name: cellResourceName(snap.ID)}, cell)
 			if err != nil {
-				if !apierrors.IsNotFound(err) {
+				if apierrors.IsNotFound(err) {
+					// The cell was deleted after the copy mirrored last was read, and
+					// its delete event has been consumed: that copy must not outlive it.
+					s.memory.forgetMirrored(snap.ID, mirrored)
+				} else {
 					s.logger.Warn().Err(err).Str("id", snap.ID).Msg("undo: read cell failed; the cell watch reconciles it")
 				}
 				break

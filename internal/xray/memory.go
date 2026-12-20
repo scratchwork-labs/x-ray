@@ -1296,17 +1296,32 @@ func (s *MemoryStore) noteWritten(cell *mcell.MemoryCell, replaced string) {
 
 // seedMirrored sets the vector of a cell MirrorCell just took: an active public
 // cell whose stored embedding is current for its text goes into the vector index
-// as it is, with no embedder call; any other leaves the index.
+// as it is, with no embedder call; any other leaves the index. It does so only
+// while the store still holds that version of the cell, checked and done under
+// the store's lock: a reconcile that mirrored and seeded a newer one keeps its
+// vector.
 func (s *MemoryStore) seedMirrored(cell *mcell.MemoryCell) {
-	if item := itemOfCell(cell); s.cells != nil && cell.Spec.Embedding != "" && item.IsActive() && !memstore.IsPrivateItem(item) {
-		doc := entryOfCell(cell)
-		vec, err := index.DecodeEmbedding(cell.Spec.Embedding)
-		if err == nil && cell.Annotations[index.FingerprintAnnotation] == s.cells.EmbeddingFingerprint(doc, cell.Spec.Embedding) &&
-			s.cells.SeedFromEmbedding(doc, vec) {
-			return
+	s.eng.WithVersion(cell.Spec.ID, cell.ResourceVersion, func() {
+		if item := itemOfCell(cell); s.cells != nil && cell.Spec.Embedding != "" && item.IsActive() && !memstore.IsPrivateItem(item) {
+			doc := entryOfCell(cell)
+			vec, err := index.DecodeEmbedding(cell.Spec.Embedding)
+			if err == nil && cell.Annotations[index.FingerprintAnnotation] == s.cells.EmbeddingFingerprint(doc, cell.Spec.Embedding) &&
+				s.cells.SeedFromEmbedding(doc, vec) {
+				return
+			}
 		}
+		s.dropVector(cell.Spec.ID)
+	})
+}
+
+// forgetMirrored drops the item of a cell MirrorCell took, and its vector, when
+// the cell has since been deleted: it does so only while the store still holds
+// that version, so a newer one is kept.
+func (s *MemoryStore) forgetMirrored(id, rv string) {
+	if it, ok := s.eng.DeleteIfVersion(id, rv); ok {
+		s.dropVector(id)
+		s.publishDelete(it)
 	}
-	s.dropVector(cell.Spec.ID)
 }
 
 // dropVector takes a cell out of the vector index.
