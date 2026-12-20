@@ -290,10 +290,6 @@ func TestUndoWrite_EventInsidePersistWindowThenRefusedFollowsTheCluster(t *testi
 	mem := NewMemoryStore()
 	syncer, c := refusingCellSyncer(t, mem, refuseMode{})
 	upsertItem(t, mem, "doc-1", "note", "public", "Doc", "content a", "", nil)
-	held, _ := mem.eng.Get("doc-1")
-	deadline := metav1.NewTime(held.StaleAfter.Truncate(time.Second)) // as a cell reads back
-	held.StaleAfter = &deadline
-	mem.eng.Put(held)
 	require.NoError(t, syncer.Persist(ctx, mem.GetItem("doc-1"), "ns"))
 
 	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
@@ -312,4 +308,46 @@ func TestUndoWrite_EventInsidePersistWindowThenRefusedFollowsTheCluster(t *testi
 	assertNotSaved(t, out, "not saved: timeout:")
 	require.Equal(t, "stale", cellOf(t, c, "doc-1").Spec.Status)
 	assert.Equal(t, "stale", mem.GetItem("doc-1").Status, "memory follows the cluster")
+}
+
+// roundTripThroughTheAPI makes the client answer a Create or Update as an API
+// server does: with the cell as stored, whole seconds only.
+func roundTripThroughTheAPI(syncer *CellSyncer) {
+	stored := func(ctx context.Context, cl client.WithWatch, obj client.Object) error {
+		return cl.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+	}
+	syncer.Client = interceptor.NewClient(syncer.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := cl.Create(ctx, obj, opts...); err != nil {
+				return err
+			}
+			return stored(ctx, cl, obj)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if err := cl.Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			return stored(ctx, cl, obj)
+		},
+	})
+}
+
+// A note carries a deadline of now plus its retention, to the nanosecond, while
+// its cell keeps whole seconds. The version Persist recorded must still stand
+// for the item, or an update that lands after a timeout is skipped as a local
+// change.
+func TestMCPExpire_NoteTimeoutAfterUpdateLandedFollowsTheCell(t *testing.T) {
+	mem := NewMemoryStore()
+	upsertItem(t, mem, "note-1", "note", "public", "Note", "a note with a deadline", "", nil)
+	require.NotZero(t, mem.GetItem("note-1").StaleAfter.Nanosecond(), "the deadline has a sub-second part")
+	syncer, c := refusingCellSyncer(t, mem, refuseMode{UpdateThenFail: true})
+	roundTripThroughTheAPI(syncer)
+	require.NoError(t, syncer.Persist(context.Background(), mem.GetItem("note-1"), "ns"))
+	srv, sid := persistServer(t, mem, syncer)
+
+	out := callTool(t, srv, sid, "expire_memory", map[string]any{"id": "note-1"})
+
+	assertNotSaved(t, out, "not saved: timeout:")
+	require.Equal(t, "stale", cellOf(t, c, "note-1").Spec.Status)
+	assert.Equal(t, "stale", mem.GetItem("note-1").Status, "memory follows the landed cell")
 }

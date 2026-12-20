@@ -454,6 +454,25 @@ func TestStore_SameSecondReadBackSetsSeenSoALandedUpdateIsTaken(t *testing.T) {
 	}
 }
 
+// A cell keeps its deadline in whole seconds, the item's has a sub-second part:
+// the read-back is still the item's own content.
+func TestStore_ReadBackWithWholeSecondDeadlineIsOurOwnContent(t *testing.T) {
+	local := mk("doc", "note", "t", "text")
+	deadline := metav1.NewTime(time.Now().Add(90 * 24 * time.Hour))
+	local.StaleAfter = &deadline
+	local.UpdatedAt = metav1.NewTime(time.Now())
+	s := NewStore()
+	s.Put(local)
+
+	cell := local
+	cut := metav1.NewTime(deadline.Truncate(time.Second))
+	cell.StaleAfter = &cut
+	cell.UpdatedAt = metav1.NewTime(local.UpdatedAt.Truncate(time.Second))
+	cell.ResourceVersion = "1"
+	assert.False(t, s.Mirror(cell))
+	assert.Equal(t, "1", s.seen["doc"].rv)
+}
+
 // A removed cell must not leave its seen entry behind, whichever way it goes.
 func TestStore_SeenIsClearedWhenACellLeavesTheStore(t *testing.T) {
 	mirrored := func() *Store {

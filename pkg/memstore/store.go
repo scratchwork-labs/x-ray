@@ -681,11 +681,23 @@ func (s *Store) Seen(id string) SeenState {
 
 // sameContent reports whether two specs say the same, leaving out the embedding
 // and the stamps, which differ between the in-memory item and the cell it was
-// written to, and reading an empty origin as the derived one it stands for.
+// written to, and reading an empty origin as the derived one it stands for. A
+// cell keeps its deadline in whole seconds, so the two deadlines are compared in
+// whole seconds.
 func sameContent(a, b memoryv1.MemoryCellSpec) bool {
 	a.CreatedAt, a.UpdatedAt, a.Origin = metav1.Time{}, metav1.Time{}, effectiveOrigin(a.Origin)
 	b.CreatedAt, b.UpdatedAt, b.Origin = metav1.Time{}, metav1.Time{}, effectiveOrigin(b.Origin)
+	a.StaleAfter, b.StaleAfter = wholeSeconds(a.StaleAfter), wholeSeconds(b.StaleAfter)
 	return memorySpecsEqualIgnoringEmbedding(a, b)
+}
+
+// wholeSeconds is t cut to whole seconds, as a cell keeps it; nil stays nil.
+func wholeSeconds(t *metav1.Time) *metav1.Time {
+	if t == nil {
+		return nil
+	}
+	cut := metav1.NewTime(t.Truncate(time.Second))
+	return &cut
 }
 
 // noteSeen records item as the version of its cell Mirror has now taken. Called
